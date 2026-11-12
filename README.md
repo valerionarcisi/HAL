@@ -79,6 +79,7 @@ hal:
     - CLAUDE_MODEL=claude-sonnet-4-20250514                   # optional, default shown (fallback translate)
     - CLAUDE_POLISH_MODEL=claude-haiku-4-5-20251001           # optional, default shown (polish pass)
     - POLISH_TRANSLATION=true                                 # optional, default true
+    - MEDIA_SERVER_SUB_GRACE_MINUTES=30                       # optional, default 30 (wait for Emby's own subs; 0 = no wait)
     - RADARR_URL=http://radarr:7878                           # optional, enables /scarica
     - RADARR_API_KEY=your_radarr_key                          # optional, enables /scarica
     - RADARR_ROOT_FOLDER=/media/films                         # optional, defaults to Radarr's own default

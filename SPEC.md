@@ -94,6 +94,9 @@ VIDEO FILE DISCOVERED
 
 ## Key Components
 
+### Media-Server Grace Window (`awaiting_media_server_subs`)
+Emby downloads hash-matched subtitles for new videos by itself and saves them next to the video with the same `.it.srt` / `.en.srt` names HAL uses. To let it go first, `scan_missing` holds every newly seen video for `MEDIA_SERVER_SUB_GRACE_MINUTES` (default 30) before queuing it. The first sighting is stamped in `state["first_seen"]`; the stamp is dropped once the window has passed. If both subs appear during the window the video is never queued; if only one appears, or none, HAL runs its normal cascade afterwards. The "new film" Telegram announcement is not delayed. Videos already in `state["seen"]` when the feature was introduced are not held. Division of labour: Emby takes only perfect (hash) matches, HAL covers everything else with `validate_sync`.
+
 ### Italian Audio Detection (`has_italian_audio`)
 Uses `ffprobe` to inspect audio stream metadata. Checks `language` tag for "ita"/"it"/"italian" and `title` tag for Italian keywords. Videos with Italian audio are skipped (no need for Italian subtitles).
 
@@ -307,6 +310,7 @@ Keys in `state.json` (main thread owns them; the scheduler also cross-checks the
 | `TMDB_API_KEY` | Recommended | TMDb v3 API key (free, unlimited). Enables IMDb ID resolution from title+year |
 | `CLAUDE_API_KEY` | No | Enables EN→IT translation fallback |
 | `CLAUDE_MODEL` | No | Default: `claude-sonnet-4-20250514` |
+| `MEDIA_SERVER_SUB_GRACE_MINUTES` | No | Minutes HAL waits after first seeing a new video before queuing it, so the media server (Emby + OpenSubtitles plugin) can save its own hash-matched subs first. Default `30`. `0` disables the wait |
 | `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN` | No | Turso DB of the contacts radar engine (separate service on the NAS). Both set = `/casa` queues requests there; either unset = `/casa` replies "not configured" and HAL starts normally |
 | `BLOG_ANALYTICS_TOKEN` | No | Bearer token for the blog analytics endpoint. Unset = `/statistiche` replies "not configured" and the weekly scheduler is off |
 | `BLOG_ANALYTICS_URL` | No | Default `https://valerionarcisi.me/api/analytics-report` |

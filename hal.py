@@ -157,6 +157,10 @@ SCAN_INTERVAL = 300  # 5 minutes
 DELAY_BETWEEN_API_CALLS = 2  # seconds
 RETRY_AFTER_HOURS = 72  # don't re-ask for 3 days after "no"
 FAILED_RETRY_HOURS = 24  # retry failed downloads after 24h
+# The media server (Emby) fetches hash-matched subs for new videos by itself.
+# HAL waits this long after first seeing a video so it only steps in when the
+# media server found nothing. 0 disables the wait.
+MEDIA_SERVER_SUB_GRACE_MINUTES = int(os.environ.get("MEDIA_SERVER_SUB_GRACE_MINUTES", "30"))
 
 # Subtitle sync validation
 SYNC_MIN_SCORE = 800  # ffsubsync score threshold — reject subs that don't match the video
@@ -196,6 +200,7 @@ def load_state():
         "downloaded": {},         # path -> {"sub": filename, "time": iso}
         "italian_original": {},   # path -> {"time": iso} (cache for TMDb original_language=it)
         "seen": [],               # list of paths already notified as "new"
+        "first_seen": {},         # path -> iso time, only while waiting for media-server subs
         "last_offset": 0,         # Telegram update offset
     }
 
@@ -1097,6 +1102,26 @@ def _notify_new_media(state, full_path, media_path):
     tg_send(f"{emoji} Nuovo {label} scaricato:\n<b>{name}</b>")
 
 
+def awaiting_media_server_subs(state, full_path, now):
+    """True while a newly seen video is inside the grace window that lets the
+    media server download its own subtitles first."""
+    if MEDIA_SERVER_SUB_GRACE_MINUTES <= 0:
+        return False
+    first_seen = state.setdefault("first_seen", {})
+    stamp = first_seen.get(full_path)
+    if stamp is None:
+        # Videos announced before this wait existed are old: no reason to hold them.
+        if full_path in state.get("seen", []):
+            return False
+        first_seen[full_path] = now.isoformat()
+        save_state(state)
+        return True
+    if now - datetime.fromisoformat(stamp) < timedelta(minutes=MEDIA_SERVER_SUB_GRACE_MINUTES):
+        return True
+    del first_seen[full_path]
+    return False
+
+
 def scan_missing(state, excludes):
     missing = []
     now = datetime.now()
@@ -1163,7 +1188,12 @@ def scan_missing(state, excludes):
                     save_state(state)
                     continue
 
+                # Decide before announcing: the announcement marks the video as seen.
+                waiting = awaiting_media_server_subs(state, full_path, now)
                 _notify_new_media(state, full_path, media_path)
+                if waiting:
+                    log.info(f"  Waiting for media-server subs: {fname}")
+                    continue
                 missing.append(full_path)
 
     return missing

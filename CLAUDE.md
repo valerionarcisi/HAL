@@ -54,6 +54,7 @@ Single-file Python 3.11 app: `hal.py` (~177 KB). Single-file test suite: `test_h
 
 - `parse_video()` — extracts `{type, name, year|season+episode}` from basename. Strips scraper noise (`www.SceneTime.com -`, `[YTS.MX]`). Series regex first, movie regex second, fallback last. **Edit very carefully — every regex change risks breaking real-world filenames.**
 - `find_imdb_id()` → `_find_imdb_id_from_nfo()` → `tmdb_find_imdb_id()` — two-step IMDb resolver. NFO first (free, local), TMDb fallback (1 API call). Both Subdl and OpenSubtitles search by IMDb ID when available.
+- `awaiting_media_server_subs()` — holds a newly seen video for the grace window (stamp in `state["first_seen"]`, main thread only) so Emby's subtitle download goes first. Must run before `_notify_new_media()`, which marks the video as seen.
 - `has_italian_audio()` / `is_italian_original()` — two complementary skip checks. First inspects audio stream metadata via `ffprobe`. Second consults TMDb `original_language` for muxed-without-tags Italian originals. Result cached in `state["italian_original"]` so TMDb is hit at most once per file.
 - `validate_sync()` — gate between download and save. Writes sub to temp file, runs `sync_subtitle(min_score=800)`, discards if score is too low. This is what keeps bad ITA subs from masking a perfectly good ENG alternative.
 - `sync_subtitle()` — runs `ffsubsync` via **`os.system()`** (NOT `subprocess.run` with pipes — pipes break `ffsubsync`'s `rich` library). 5-minute timeout. Non-blocking on failure: returns unsynced sub.
@@ -236,6 +237,10 @@ Translation tuning:
 - `CLAUDE_MODEL` (default `claude-sonnet-4-20250514`) — full translate model
 - `CLAUDE_POLISH_MODEL` (default `claude-haiku-4-5-20251001`) — polish model
 - `POLISH_TRANSLATION` (default `true`) — toggle polish pass
+
+Coexistence with the media server:
+
+- `MEDIA_SERVER_SUB_GRACE_MINUTES` (default `30`, `0` disables) — how long `scan_missing` holds a newly seen video so Emby can save its own hash-matched subs first. Emby must be able to write next to the video and must keep "perfect match only" on: an unsynced `.it.srt` saved by Emby would make HAL skip the video.
 
 Radarr (enables `/scarica`):
 

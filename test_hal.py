@@ -481,6 +481,83 @@ class TestItalianOriginalDetection(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class TestMediaServerSubGrace(unittest.TestCase):
+    """New videos wait for the media server's own subtitle download before
+    HAL queues them, so the two never work on the same file at once."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        film_dir = os.path.join(self.tmp, "Some Film (2020)")
+        os.makedirs(film_dir)
+        self.video = os.path.join(film_dir, "Some.Film.2020.mkv")
+        open(self.video, "w").close()
+        self.base = os.path.splitext(self.video)[0]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _scan(self, state, grace_minutes=30):
+        with patch.object(hal, "FILMS_PATH", self.tmp), \
+             patch.object(hal, "SERIES_PATH", "/nonexistent"), \
+             patch.object(hal, "MEDIA_SERVER_SUB_GRACE_MINUTES", grace_minutes), \
+             patch.object(hal, "has_italian_audio", return_value=False), \
+             patch.object(hal, "is_italian_original", return_value=False), \
+             patch.object(hal, "tg_send"), \
+             patch.object(hal, "save_state"):
+            return hal.scan_missing(state, excludes=set())
+
+    def _state(self):
+        return {"asked": {}, "downloaded": {}, "italian_original": {}, "seen": []}
+
+    def _age_first_sighting(self, state, minutes):
+        stamp = hal.datetime.now() - hal.timedelta(minutes=minutes)
+        state["first_seen"][self.video] = stamp.isoformat()
+
+    def test_new_video_is_deferred_and_stamped_on_first_sighting(self):
+        state = self._state()
+        self.assertEqual(self._scan(state), [])
+        self.assertIn(self.video, state["first_seen"])
+
+    def test_new_video_is_still_announced_while_deferred(self):
+        state = self._state()
+        self._scan(state)
+        self.assertIn(self.video, state["seen"])
+
+    def test_video_stays_deferred_inside_the_grace_window(self):
+        state = self._state()
+        self._scan(state)
+        self._age_first_sighting(state, minutes=29)
+        self.assertEqual(self._scan(state), [])
+
+    def test_video_is_queued_once_the_grace_window_has_passed(self):
+        state = self._state()
+        self._scan(state)
+        self._age_first_sighting(state, minutes=31)
+        self.assertEqual(self._scan(state), [self.video])
+
+    def test_video_is_never_queued_if_media_server_delivers_both_subs(self):
+        state = self._state()
+        self._scan(state)
+        open(self.base + ".it.srt", "w").close()
+        open(self.base + ".en.srt", "w").close()
+        self._age_first_sighting(state, minutes=31)
+        self.assertEqual(self._scan(state), [])
+
+    def test_zero_grace_disables_the_wait(self):
+        state = self._state()
+        self.assertEqual(self._scan(state, grace_minutes=0), [self.video])
+
+    def test_video_known_before_the_grace_existed_is_not_deferred(self):
+        state = self._state()
+        state["seen"].append(self.video)
+        self.assertEqual(self._scan(state), [self.video])
+
+    def test_state_without_first_seen_key_is_handled(self):
+        state = {"asked": {}, "downloaded": {}}
+        self.assertEqual(self._scan(state), [])
+        self.assertIn(self.video, state["first_seen"])
+
+
 class TestFindEnglishSub(unittest.TestCase):
     def test_finds_en_srt(self):
         tmp = tempfile.mkdtemp()
