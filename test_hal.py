@@ -8572,88 +8572,302 @@ class TestLinkLogs(_LinkFlowFixture):
 # /copione — script translation
 # =============================================================================
 
-_SCRIPT_PAGE_1 = (
-    "                        ARRIVAL\n\n\n"
-    "56   INT. TENDA OPERAZIONI - POCO DOPO                       56\n\n"
-    "Louise entra nella tenda. Ian e Weber sono\n"
-    "già lì.\n\n"
-    "                     IAN\n"
-    "           Congratulazioni, sei un pappagallo.\n\n"
-    "                    COLONNELLO WEBER\n"
-    "              (esaminando la lista)\n"
-    "           Gli insegnerà il suo nome? E quello\n"
-    "           di Ian?\n\n"
-    "                                              STACCO SU:\n\n"
-    "Tradotto a scopo didattico\n"
-)
-_SCRIPT_TEXT = (_SCRIPT_PAGE_1 + "\f                                    2.\n"
-                "          COLONNELLO WEBER (CONT'D)\n"
-                "    Buona fortuna.\n\n"
-                "Tradotto a scopo didattico\n"
-                "\f                                    3.\n"
-                "Weber se ne va.\n\n"
-                "Tradotto a scopo didattico\n")
+_CW = 4.74
+_LH = 7.85
 
 
-class TestScreenplayParser(unittest.TestCase):
+def _span(x, y, text, bold=False, size=7.9):
+    return [x, y, round(x + len(text) * _CW, 2), y + size, size, bold, text]
+
+
+def _page(lines, rules=(), number=None, left=64.9, footer=True):
+    rows = [[s] if not isinstance(s[0], list) else s for s in lines]
+    if number:
+        rows.append([_span(319.6, 47.2, f"{number}.")])
+    if footer:
+        rows.append([_span(left + 100, 560, "Draft")])
+    return {"w": 378.0, "h": 594.0, "lines": rows, "rules": [list(r) for r in rules]}
+
+
+def _script_pages():
+    L2, L3 = 68.8, 64.9
+    p1 = _page([_span(150, 200, "THREE BILLBOARDS"), _span(180, 220, "by"), _span(160, 228, "Martin McDonagh")],
+               footer=False)
+    y = 126.5
+    p2 = _page([
+        [_span(L2 - 35.4, 71.5, "1"), _span(L2, 71.5, "EXT. ROAD - DAY", bold=True), _span(L2 + 272.4, 71.5, "1")],
+        _span(L2, 87.2, "MILDRED drives along a road."),
+        [_span(L2, 95.05, "She stops."), _span(L2, 95.05, "She stops.")],
+        _span(L2 + 117.9, 110.8, "MILDRED", bold=True),
+        _span(L2 + 89.7, 118.65, "(quietly)"),
+        _span(L2 + 58.9, y, "You Red Welby?"),
+        _span(L2 + 58.9, y + _LH, "Yes."),
+        _span(L2 + 89.7, 150, "(MORE)"),
+    ], rules=[(L2 + 58.9 + 4 * _CW, L2 + 58.9 + 7 * _CW, y + 7.9 + 0.4)], number=2, left=L2)
+    p3 = _page([
+        _span(L3 + 117.9, 71.5, "RED (CONT’D)", bold=True),
+        _span(L3 + 58.9, 79.35, "Fine."),
+        _span(L3 + 250, 95.1, "CUT TO:"),
+        [_span(L3 - 35.4, 110.8, "2A"), _span(L3, 110.8, "INT. OFFICE - NIGHT"), _span(L3 + 272.4, 110.8, "2A")],
+        _span(L3, 126.5, "Quiet. It’s late."),
+    ], number=3, left=L3)
+    p4 = _page([_span(L2, 71.5, "Morning comes to the town.")], number=4, left=L2)
+    p5 = _page([_span(L3, 100, "Hello there, Welby"), _span(L3 + 5, 100.5, "BATTLE OF THE SEXES")], number=5, left=L3)
+    return [p1, p2, p3, p4, p5]
+
+
+def _kinds(doc):
+    return [(b["page"], b["kind"], " / ".join(b["lines"])) for b in doc["blocks"]]
+
+
+class TestScriptLayoutAnalysis(unittest.TestCase):
     def setUp(self):
-        self.els = hal.parse_screenplay(_SCRIPT_TEXT)
+        self.doc = hal.analyze_script_layout(_script_pages())
 
-    def kinds(self):
-        return [e["kind"] for e in self.els]
+    def test_blocks_in_order(self):
+        self.assertEqual(_kinds(self.doc), [
+            (1, "title", "THREE BILLBOARDS"), (1, "title", "by / Martin McDonagh"),
+            (2, "heading", "EXT. ROAD - DAY"), (2, "action", "MILDRED drives along a road. / She stops."),
+            (2, "character", "MILDRED"), (2, "paren", "(quietly)"), (2, "dialogue", "You Red Welby? / Yes."),
+            (3, "character", "RED (CONT’D)"), (3, "dialogue", "Fine."), (3, "transition", "CUT TO:"),
+            (3, "heading", "INT. OFFICE - NIGHT"), (3, "action", "Quiet. It’s late."),
+            (4, "action", "Morning comes to the town."),
+        ])
 
-    def test_scene_heading_loses_scene_numbers(self):
-        self.assertIn({"kind": "heading", "text": "INT. TENDA OPERAZIONI - POCO DOPO"}, self.els)
+    def test_scene_numbers_kept_off_the_text(self):
+        headings = [b for b in self.doc["blocks"] if b["kind"] == "heading"]
+        self.assertEqual([b["scene"] for b in headings], ["1", "2A"])
 
-    def test_action_lines_are_joined(self):
-        self.assertIn({"kind": "action", "text": "Louise entra nella tenda. Ian e Weber sono già lì."}, self.els)
+    def test_indents_measured_from_each_page_margin(self):
+        meta = self.doc["meta"]
+        self.assertEqual(meta["left"], 64.9)
+        self.assertAlmostEqual(meta["indent"]["dialogue"], 58.9, places=1)
+        self.assertAlmostEqual(meta["indent"]["paren"], 89.7, places=1)
+        self.assertAlmostEqual(meta["indent"]["character"], 117.9, places=1)
+        self.assertAlmostEqual(meta["scene_left"], -35.4, places=1)
+        self.assertAlmostEqual(meta["scene_right"], 272.4, places=1)
 
-    def test_dialogue_with_parenthetical(self):
-        weber = [e for e in self.els if e["kind"] == "dialogue" and e["speaker"] == "COLONNELLO WEBER"][0]
-        self.assertEqual(weber["parts"], [["paren", "(esaminando la lista)"],
-                                          ["line", "Gli insegnerà il suo nome? E quello di Ian?"]])
+    def test_page_measures(self):
+        meta = self.doc["meta"]
+        self.assertEqual((meta["page_w"], meta["page_h"], meta["size"]), (378.0, 594.0, 7.9))
+        self.assertAlmostEqual(meta["leading"], 7.85, places=2)
+        self.assertAlmostEqual(meta["char_w"], _CW, places=2)
+        self.assertAlmostEqual(meta["page_number_y"], 47.2, places=1)
 
-    def test_cue_found_on_a_page_with_another_margin(self):
-        cont = [e for e in self.els if e["kind"] == "dialogue" and e["speaker"].endswith("(CONT'D)")]
-        self.assertEqual(cont[0]["parts"], [["line", "Buona fortuna."]])
+    def test_page_numbers_more_and_footer_dropped(self):
+        text = json.dumps(self.doc["blocks"], ensure_ascii=False)
+        for junk in ('"2."', "(MORE)", "Draft"):
+            self.assertNotIn(junk, text)
 
-    def test_transition(self):
-        self.assertIn({"kind": "transition", "text": "STACCO SU:"}, self.els)
+    def test_duplicated_text_read_once(self):
+        action = [b for b in self.doc["blocks"] if b["kind"] == "action"][0]
+        self.assertEqual(action["lines"], ["MILDRED drives along a road.", "She stops."])
 
-    def test_page_numbers_and_repeated_footer_dropped(self):
-        texts = json.dumps(self.els, ensure_ascii=False)
-        self.assertNotIn("Tradotto a scopo didattico", texts)
-        self.assertNotIn('"2."', texts)
+    def test_overprinted_page_not_read(self):
+        self.assertEqual(self.doc["overlap_pages"], [5])
+        self.assertNotIn("BATTLE", json.dumps(self.doc["blocks"]))
 
-    def test_title_kept_as_action(self):
-        self.assertEqual(self.els[0], {"kind": "action", "text": "ARRIVAL"})
+    def test_underline_ranges(self):
+        dialogue = [b for b in self.doc["blocks"] if b["kind"] == "dialogue"][0]
+        self.assertEqual(dialogue["underlines"], [[[4, 7]], []])
 
-    def test_footer_kept_when_too_few_pages(self):
-        els = hal.parse_screenplay(_SCRIPT_PAGE_1)
-        self.assertIn({"kind": "action", "text": "Tradotto a scopo didattico"}, els)
+    def test_speakers_on_dialogue(self):
+        speakers = {b["id"]: b["speaker"] for b in self.doc["blocks"] if b["kind"] in ("dialogue", "paren")}
+        self.assertEqual(sorted(set(speakers.values())), ["MILDRED", "RED"])
 
-    def test_empty_text(self):
-        self.assertEqual(hal.parse_screenplay(""), [])
-        self.assertEqual(hal.parse_screenplay("\f\n  \n"), [])
+    def test_inline_scene_number(self):
+        pages = [_page([_span(108, 100, "56  INT. TENDA - GIORNO"), _span(108, 116, "Louise entra.")])] * 1
+        doc = hal.analyze_script_layout(pages)
+        self.assertEqual(doc["blocks"][0]["kind"], "heading")
+        self.assertEqual(doc["blocks"][0]["lines"], ["INT. TENDA - GIORNO"])
+        self.assertEqual(doc["blocks"][0]["scene"], "56")
 
-    def test_uppercase_title_without_dialogue_is_action(self):
-        els = hal.parse_screenplay("Testo.\n\n                    LA CASA DEL LAGO\n\nAltro testo.\n")
-        self.assertEqual([e["kind"] for e in els], ["action", "action", "action"])
+    def test_letter_spaced_title_joined(self):
+        letters = [_span(43.2 + i * 14, 64, ch) for i, ch in enumerate("FOR")] + \
+                  [_span(43.2 + 3 * 14 + 10 + i * 14, 64, ch) for i, ch in enumerate("YOU")]
+        doc = hal.analyze_script_layout([_page([letters], footer=False)])
+        self.assertEqual(doc["blocks"][0]["lines"], ["FOR YOU"])
 
-    def test_segments_number_every_translatable_part(self):
-        segs = hal.screenplay_segments(self.els)
-        self.assertEqual([s[0] for s in segs], list(range(len(segs))))
-        self.assertIn((segs[0][0], "action", "", "ARRIVAL"), segs)
-        parens = [s for s in segs if s[1] == "paren"]
-        self.assertEqual(parens[0][2], "COLONNELLO WEBER")
-        cont = [s for s in segs if s[3] == "Buona fortuna."]
-        self.assertEqual(cont[0][2], "COLONNELLO WEBER")
+    def test_empty(self):
+        self.assertEqual(hal.analyze_script_layout([])["blocks"], [])
+        self.assertEqual(hal.analyze_script_layout([{"w": 1, "h": 1, "lines": [], "rules": []}])["blocks"], [])
+
+    def test_segments(self):
+        segs = hal.script_segments(self.doc["blocks"])
+        kinds = [(s[1], s[2], s[3]) for s in segs]
+        self.assertIn(("line", "MILDRED", "You Red Welby? Yes."), kinds)
+        self.assertIn(("paren", "MILDRED", "(quietly)"), kinds)
+        self.assertIn(("action", "", "THREE BILLBOARDS"), kinds)
+        self.assertNotIn("character", [s[1] for s in segs])
+        self.assertEqual(segs[0][0], 0)
 
     def test_speaker_name(self):
         self.assertEqual(hal.speaker_name("WEBER (CONT'D)"), "WEBER")
         self.assertEqual(hal.speaker_name("MARTY (V.O.) (CONT'D)"), "MARTY")
         self.assertEqual(hal.speaker_name("IAN"), "IAN")
         self.assertEqual(hal.speaker_name("(VOCE)"), "(VOCE)")
+
+
+class TestScriptExtractor(unittest.TestCase):
+    def run_with(self, stdout, rc=0):
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append((cmd, kw))
+            return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr="")
+        return calls, runner
+
+    def test_isolated_child_with_limits(self):
+        calls, runner = self.run_with(json.dumps({"pages": [{"w": 1, "h": 1, "lines": [], "rules": []}]}))
+        self.assertEqual(len(hal.extract_pdf_layout("/x.pdf", runner=runner)), 1)
+        cmd, kw = calls[0]
+        self.assertEqual(cmd[1:3], ["-I", "-c"])
+        self.assertEqual(cmd[4:], ["/x.pdf", str(hal.SCRIPT_MAX_PAGES)])
+        self.assertIs(kw["preexec_fn"], hal._limit_child_resources)
+        self.assertTrue(kw["timeout"])
+
+    def test_errors(self):
+        for stdout, rc, msg in [(json.dumps({"error": "pages", "pages": 999}), 0, "too many pages"),
+                                (json.dumps({"error": "encrypted"}), 0, "encrypted"),
+                                ("garbage", 0, "not a readable PDF"), ("", 1, "not a readable PDF")]:
+            _, runner = self.run_with(stdout, rc)
+            with self.assertRaises(ValueError) as ctx:
+                hal.extract_pdf_layout("/x.pdf", runner=runner)
+            self.assertIn(msg, str(ctx.exception))
+
+
+class TestScriptPageLayout(unittest.TestCase):
+    def setUp(self):
+        self.doc = hal.analyze_script_layout(_script_pages())
+        self.trans = {s[0]: f"T{s[0]} " + s[3] for s in hal.script_segments(self.doc["blocks"])}
+
+    def texts(self, pages):
+        return [[op for op in ops if op[0] == "text"] for ops in pages]
+
+    def test_original_then_translation_in_brown_italics(self):
+        pages = self.texts(hal.layout_script_pages(self.doc, self.trans))
+        flat = [op for p in pages for op in p]
+        i = next(n for n, op in enumerate(flat) if op[6] == "You Red Welby?")
+        self.assertEqual(flat[i][3], "R")
+        nxt = [op for op in flat[i + 1:] if op[6].startswith("T")][0]
+        dialogue_id = [b["id"] for b in self.doc["blocks"] if b["kind"] == "dialogue"][0]
+        self.assertTrue(nxt[6].startswith(f"T{dialogue_id} You Red Welby?"))
+        self.assertEqual((nxt[3], nxt[5]), ("I", hal._SCRIPT_TRANSLATION_RGB))
+        self.assertAlmostEqual(nxt[1], flat[i][1])
+
+    def test_character_once_not_translated(self):
+        flat = [op[6] for p in self.texts(hal.layout_script_pages(self.doc, self.trans)) for op in p]
+        self.assertEqual(flat.count("MILDRED"), 1)
+        cue_id = [b["id"] for b in self.doc["blocks"] if b["kind"] == "character"][0]
+        self.assertFalse(any(t.startswith(f"T{cue_id} ") for t in flat))
+
+    def test_same_page_and_indents(self):
+        pages = hal.layout_script_pages(self.doc, self.trans)
+        flat = [op for p in self.texts(pages) for op in p]
+        xs = {op[6]: op[1] for op in flat}
+        self.assertAlmostEqual(xs["MILDRED"], 64.9 + 117.9, places=1)
+        self.assertAlmostEqual(xs["(quietly)"], 64.9 + 89.7, places=1)
+        self.assertAlmostEqual(xs["Yes."], 64.9 + 58.9, places=1)
+        self.assertAlmostEqual(xs["MILDRED drives along a road."], 64.9, places=1)
+
+    def test_scene_numbers_both_sides(self):
+        flat = [op for p in self.texts(hal.layout_script_pages(self.doc, self.trans)) for op in p]
+        ones = [op for op in flat if op[6] == "2A"]
+        self.assertEqual(len(ones), 2)
+        self.assertAlmostEqual(sorted(o[1] for o in ones)[0], 64.9 - 35.4, places=1)
+
+    def test_page_numbers_and_original_page_marks(self):
+        pages = self.texts(hal.layout_script_pages(self.doc, {}))
+        self.assertFalse(any(op[6] == "1." for op in pages[0]))
+        if len(pages) > 1:
+            self.assertTrue(any(op[6] == "2." for op in pages[1]))
+        marks = [op[6] for p in pages for op in p if re.fullmatch(r"\[\d+\]", op[6])]
+        self.assertEqual(marks, ["[1]", "[2]", "[3]", "[4]", "[5]"])
+
+    def test_overlap_note(self):
+        flat = [op[6] for p in self.texts(hal.layout_script_pages(self.doc, self.trans)) for op in p]
+        self.assertTrue(any("Pagina 5 dell'originale: testo sovrapposto" in t for t in flat))
+
+    def test_underline_drawn(self):
+        lines = [op for p in hal.layout_script_pages(self.doc, self.trans) for op in p if op[0] == "line"]
+        self.assertEqual(len(lines), 1)
+        self.assertAlmostEqual(lines[0][3] - lines[0][1], 3 * 7.9 * 0.6, places=1)
+
+    def test_missing_translation_marked(self):
+        flat = [op[6] for p in self.texts(hal.layout_script_pages(self.doc, {})) for op in p]
+        self.assertIn("[traduzione mancante]", flat)
+
+    def small_doc(self, n_blocks, lines_per_block=1):
+        meta = dict(self.doc["meta"], top=70.0, bottom=70.0 + 12 * _LH)
+        blocks = []
+        for i in range(n_blocks):
+            blocks += [{"id": len(blocks), "kind": "character", "lines": [f"CHAR{i}"], "underlines": [[]],
+                        "page": 2, "scene": None, "speaker": None},
+                       {"id": len(blocks) + 1, "kind": "dialogue", "lines": [f"line {i}"] * lines_per_block,
+                        "underlines": [[]] * lines_per_block, "page": 2, "scene": None, "speaker": f"CHAR{i}"}]
+        return {"meta": meta, "blocks": blocks, "overlap_pages": []}
+
+    def test_character_never_alone_at_page_bottom(self):
+        doc = self.small_doc(6)
+        for ops in self.texts(hal.layout_script_pages(doc, {})):
+            body = [op for op in ops if not re.fullmatch(r"\[\d+\]|\d+\.", op[6])]
+            self.assertFalse(body[-1][6].startswith("CHAR"), [o[6] for o in body])
+
+    def test_heading_rides_with_next_block(self):
+        meta = dict(self.doc["meta"], top=70.0, bottom=70.0 + 10 * _LH)
+        blocks = [{"id": i, "kind": "action", "lines": [f"a{i}"], "underlines": [[]], "page": 2, "scene": None,
+                   "speaker": None} for i in range(3)]
+        blocks.append({"id": 3, "kind": "heading", "lines": ["INT. X - DAY"], "underlines": [[]], "page": 2,
+                       "scene": "9", "speaker": None})
+        blocks.append({"id": 4, "kind": "action", "lines": ["after"], "underlines": [[]], "page": 2, "scene": None,
+                       "speaker": None})
+        pages = self.texts(hal.layout_script_pages({"meta": meta, "blocks": blocks, "overlap_pages": []}, {}))
+        page_of = {op[6]: n for n, ops in enumerate(pages) for op in ops}
+        self.assertEqual(page_of["INT. X - DAY"], page_of["after"])
+
+    def test_block_longer_than_a_page_is_split(self):
+        doc = self.small_doc(1, lines_per_block=30)
+        pages = self.texts(hal.layout_script_pages(doc, {}))
+        self.assertGreater(len(pages), 2)
+        first_body = [op[6] for op in pages[0] if not re.fullmatch(r"\[\d+\]", op[6])]
+        self.assertEqual(first_body[0], "CHAR0")
+        self.assertIn("line 0", first_body)
+
+    def test_translation_wrapped_to_block_width(self):
+        long = "parola " * 30
+        trans = {s[0]: long for s in hal.script_segments(self.doc["blocks"])}
+        flat = [op for p in self.texts(hal.layout_script_pages(self.doc, trans)) for op in p if op[3] == "I"]
+        widths = self.doc["meta"]["wrap"]
+        self.assertTrue(all(len(op[6]) <= max(widths.values()) for op in flat))
+        dialogue_rows = [op for op in flat if abs(op[1] - (64.9 + 58.9)) < 0.1]
+        self.assertTrue(dialogue_rows and all(len(op[6]) <= widths["dialogue"] for op in dialogue_rows))
+
+    def test_wrap(self):
+        self.assertEqual(hal._wrap("uno due tre", 7), ["uno due", "tre"])
+        self.assertEqual(hal._wrap("x" * 10, 4), ["xxxx", "xxxx", "xx"])
+        self.assertEqual(hal._wrap("", 10), [""])
+
+    def test_output_name(self):
+        self.assertEqual(hal.translated_file_name("ARRIVAL. Sc. 56 ITA .pdf", "it", "en"),
+                         ("ARRIVAL. Sc. 56 ITA - IT-EN.pdf", "ARRIVAL. Sc. 56 ITA"))
+        self.assertEqual(hal.translated_file_name("a/b:c.PDF", "en", "it")[0], "a b c - EN-IT.pdf")
+        self.assertEqual(hal.translated_file_name(".pdf", "en", "it")[0], "Copione - EN-IT.pdf")
+
+
+try:
+    import pymupdf as _pymupdf  # noqa: F401 — optional: only the real image has it
+except ImportError:
+    _pymupdf = None
+
+
+@unittest.skipUnless(_pymupdf, "PyMuPDF not installed (it is in the HAL image)")
+class TestRenderScriptPdf(unittest.TestCase):
+    def test_renders_pages_of_original_size(self):
+        doc = hal.analyze_script_layout(_script_pages())
+        pdf = hal.render_script_pdf(doc, {}, "T", "en", "it")
+        out = _pymupdf.open(stream=pdf, filetype="pdf")
+        self.assertEqual((out[0].rect.width, out[0].rect.height), (378.0, 594.0))
+        self.assertIn("You Red Welby?", "".join(p.get_text() for p in out))
 
 
 class TestScriptLanguage(unittest.TestCase):
@@ -8678,132 +8892,6 @@ class TestScriptLanguage(unittest.TestCase):
         self.assertEqual(hal.translation_direction("it"), "en")
         self.assertEqual(hal.translation_direction("fr"), "it")
         self.assertEqual(hal.translation_direction("other"), "it")
-
-
-def _pdf_objects(pdf):
-    """Check the xref table points at every object; return the decompressed page streams."""
-    xref_at = int(pdf.rsplit(b"startxref\n", 1)[1].split(b"\n")[0])
-    table = pdf[xref_at:].split(b"\n")
-    count = int(table[1].split()[1])
-    for n in range(1, count):
-        offset = int(table[2 + n].split()[0])
-        assert pdf[offset:].startswith(f"{n} 0 obj".encode()), n
-    streams = []
-    for m in re.finditer(rb"stream\n(.*?)\nendstream", pdf, re.S):
-        streams.append(zlib.decompress(m.group(1)))
-    return streams
-
-
-class TestBilingualPdf(unittest.TestCase):
-    def setUp(self):
-        self.els = hal.parse_screenplay(_SCRIPT_TEXT)
-        self.segs = hal.screenplay_segments(self.els)
-
-    def build(self, els=None, trans=None, src="it", dst="en", title="ARRIVAL"):
-        return hal.build_bilingual_pdf(self.els if els is None else els, trans or {}, title, src, dst)
-
-    def test_valid_pdf_with_source_then_translation(self):
-        trans = {s[0]: f"EN {s[3]}" for s in self.segs}
-        pdf = self.build(trans=trans)
-        self.assertTrue(pdf.startswith(b"%PDF-1.4"))
-        body = b"".join(_pdf_objects(pdf))
-        self.assertLess(body.index(b"(Buona fortuna.)"), body.index(b"(EN Buona fortuna.)"))
-        self.assertIn(b"/FI 12 Tf 0.478 0.416 0.333 rg", body)
-        self.assertIn(b"/BaseFont /Courier ", pdf)
-
-    def test_phone_sized_pages(self):
-        self.assertIn(b"/MediaBox [0 0 360 640]", self.build())
-
-    def test_running_header(self):
-        body = b"".join(_pdf_objects(self.build(src="en", dst="it")))
-        self.assertIn(b"(ARRIVAL \xb7 EN ) Tj".replace(b"\\xb7", b"\xb7"), body)
-        self.assertIn(b"(\\256) Tj", body)
-        self.assertIn(b"( IT) Tj", body)
-        self.assertIn(b"(1) Tj", body)
-
-    def x_of(self, body, text):
-        m = re.search(rb"([\d.]+) [\d.]+ Td \(" + re.escape(text) + rb"\) Tj", body)
-        return float(m.group(1))
-
-    def test_cue_centred_once_and_lines_indented(self):
-        trans = {s[0]: f"EN {s[3]}"[:30] for s in self.segs}
-        body = b"".join(_pdf_objects(self.build(trans=trans)))
-        self.assertEqual(body.count(b"(IAN) Tj"), 1)
-        centre = hal.PDF_MARGIN + (hal.PDF_COLS - 3) // 2 * hal.PDF_CHAR_W
-        self.assertAlmostEqual(self.x_of(body, b"IAN"), centre, places=0)
-        indent = hal.PDF_MARGIN + hal.PDF_DIALOGUE_INDENT * hal.PDF_CHAR_W
-        self.assertAlmostEqual(self.x_of(body, b"Congratulazioni, sei un pappagallo."), indent, places=0)
-        self.assertAlmostEqual(self.x_of(body, b"EN Congratulazioni, sei un pap"), indent, places=0)
-
-    def test_parentheticals_centred(self):
-        trans = {s[0]: "(going through the list)" if s[1] == "paren" else "x" for s in self.segs}
-        body = b"".join(_pdf_objects(self.build(trans=trans)))
-        src_text = b"\\(esaminando la lista\\)"
-        tr_text = b"\\(going through the list\\)"
-        self.assertAlmostEqual(self.x_of(body, src_text),
-                               hal.PDF_MARGIN + (hal.PDF_COLS - 21) // 2 * hal.PDF_CHAR_W, places=0)
-        self.assertAlmostEqual(self.x_of(body, tr_text),
-                               hal.PDF_MARGIN + (hal.PDF_COLS - 24) // 2 * hal.PDF_CHAR_W, places=0)
-
-    def test_heading_then_translation_below(self):
-        trans = {s[0]: "INT. OPERATIONS TENT - SHORTLY AFTER" for s in self.segs if s[1] == "heading"}
-        body = b"".join(_pdf_objects(self.build(trans=trans)))
-        a = body.index(b"(INT. TENDA OPERAZIONI - POCO DOPO)")
-        b = body.index(b"(INT. OPERATIONS TENT - SHORTLY AFTER)")
-        self.assertLess(a, b)
-        self.assertIn(b"/FB 12 Tf", body[a - 80:a])
-
-    def test_cue_extension_translated(self):
-        els = [{"kind": "dialogue", "speaker": "MARTY (V.O.)", "parts": [["line", "Hi."]]}]
-        body = b"".join(_pdf_objects(self.build(els=els, trans={0: "Ciao."}, src="en", dst="it")))
-        self.assertIn(b"(MARTY \\(V.O.\\)) Tj", body)
-        self.assertIn(b"(MARTY \\(F.C.\\)) Tj", body)
-
-    def test_missing_translation_marked(self):
-        self.assertIn(b"[traduzione mancante]", b"".join(_pdf_objects(self.build())))
-
-    def test_escapes_and_accents(self):
-        els = [{"kind": "action", "text": "Lui (piano) dice \\ ciao — è così… ☃ →"}]
-        body = b"".join(_pdf_objects(self.build(els=els, trans={0: "He (quietly)"})))
-        self.assertIn(b"Lui \\(piano\\) dice \\\\ ciao \x97 \xe8 cos\xec\x85 ? ->", body)
-        self.assertIn(b"He \\(quietly\\)", body)
-
-    def test_long_script_paginates(self):
-        els = [{"kind": "action", "text": f"Riga numero {n} " * 8} for n in range(200)]
-        pdf = self.build(els=els)
-        pages = int(re.search(rb"/Count (\d+)", pdf).group(1))
-        self.assertGreater(pages, 20)
-        self.assertEqual(len(_pdf_objects(pdf)), pages)
-        self.assertIn(f"({pages}) Tj".encode(), b"".join(_pdf_objects(pdf)))
-
-    def test_empty_script_still_one_page(self):
-        self.assertIn(b"/Count 1", self.build(els=[]))
-
-    def test_wrap(self):
-        self.assertEqual(hal._wrap("uno due tre", 7), ["uno due", "tre"])
-        self.assertEqual(hal._wrap("x" * 10, 4), ["xxxx", "xxxx", "xx"])
-        self.assertEqual(hal._wrap("", 10), [""])
-
-    def test_output_name(self):
-        self.assertEqual(hal.translated_file_name("ARRIVAL. Sc. 56 ITA .pdf", "it", "en"),
-                         ("ARRIVAL. Sc. 56 ITA - IT-EN.pdf", "ARRIVAL. Sc. 56 ITA"))
-        self.assertEqual(hal.translated_file_name("a/b:c.PDF", "en", "it")[0], "a b c - EN-IT.pdf")
-        self.assertEqual(hal.translated_file_name(".pdf", "en", "it")[0], "Copione - EN-IT.pdf")
-
-
-class TestTranslateCue(unittest.TestCase):
-    def test_en_to_it(self):
-        self.assertEqual(hal.translate_cue("MARTY (V.O.)", "it"), ("MARTY (V.O.)", "MARTY (F.C.)"))
-        self.assertEqual(hal.translate_cue("KAY (O.S.) (CONT'D)", "it"), ("KAY (O.S.) (CONT'D)", "KAY (F.C.) (CONT.)"))
-
-    def test_it_to_en(self):
-        self.assertEqual(hal.translate_cue("LOUISE (F.C.)", "en"), ("LOUISE (F.C.)", "LOUISE (O.S.)"))
-        self.assertEqual(hal.translate_cue("WEBER (CONT.)", "en"), ("WEBER (CONT.)", "WEBER (CONT'D)"))
-
-    def test_nothing_to_translate(self):
-        self.assertEqual(hal.translate_cue("IAN", "it"), ("IAN", None))
-        self.assertEqual(hal.translate_cue("IAN (BEAT)", "it"), ("IAN (BEAT)", None))
-        self.assertEqual(hal.translate_cue("IAN (F.C.)", "it"), ("IAN (F.C.)", None))
 
 
 def _model_reply(content, finish="stop", tokens=(100, 50)):
@@ -9326,34 +9414,40 @@ class TestScriptChatMessages(_ScriptFlowFixture):
         self.assertTrue(hal.gdrive_connected())
 
 
-def _fake_poppler(text, pages=3):
+def _fake_extractor(pages=None, rc=0, stdout=None):
     def run(cmd, **kw):
-        if cmd[0] == "pdfinfo":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"Title: x\nPages:          {pages}\n", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+        out = stdout if stdout is not None else json.dumps({"pages": _script_pages() if pages is None else pages})
+        return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="")
     return run
 
 
 class TestScriptPrepAndTranslate(_ScriptFlowFixture):
     def setUp(self):
         super().setUp()
+        self.rendered = []
+        p = patch.object(hal, "render_script_pdf",
+                         side_effect=lambda *a: self.rendered.append(a) or b"%PDF-rendered")
+        p.start()
+        self.addCleanup(p.stop)
         self.requests["pending_scripts"] = {"k": {"files": [], "created": time.time(),
                                                   "source": {"origin": "drive", "id": "a", "name": "ARRIVAL.pdf", "size": 10}}}
 
-    def prep(self, data=b"%PDF-1.4 fake", text=_SCRIPT_TEXT, pages=3):
+    def prep(self, data=b"%PDF-1.4 fake", pages=None, stdout=None):
         with patch.object(hal, "drive_download_file", return_value=data):
-            hal.do_script_prep("k", msg_id=5, runner=_fake_poppler(text, pages))
+            hal.do_script_prep("k", msg_id=5, runner=_fake_extractor(pages, stdout=stdout))
 
     def test_prep_shows_estimate_and_buttons(self):
         self.prep()
         text, kw = self.edited[-1][1], self.edited[-1][2]
-        self.assertIn("Pagine: 3", text)
-        self.assertIn("italiano → inglese", text)
+        self.assertIn("Pagine: 5", text)
+        self.assertIn("inglese → italiano", text)
+        self.assertIn("pagina 5 dell'originale", text.lower())
         self.assertIn("Costo stimato", text)
         self.assertEqual([b["callback_data"] for b in self.buttons(kw["reply_markup"])], ["scr_go:k", "scr_cancel:k"])
         entry = self.requests["pending_scripts"]["k"]
-        self.assertEqual((entry["src"], entry["dst"]), ("it", "en"))
-        self.assertTrue(os.path.exists(os.path.join(entry["work_dir"], "elements.json")))
+        self.assertEqual((entry["src"], entry["dst"]), ("en", "it"))
+        self.assertEqual(entry["overlap_pages"], [5])
+        self.assertTrue(os.path.exists(os.path.join(entry["work_dir"], "script.json")))
 
     def test_not_a_pdf(self):
         self.prep(data=b"MZ\x90\x00 exe")
@@ -9361,22 +9455,22 @@ class TestScriptPrepAndTranslate(_ScriptFlowFixture):
         self.assertNotIn("k", self.requests["pending_scripts"])
 
     def test_scanned_pdf(self):
-        self.prep(text="\f\f")
+        self.prep(pages=[{"w": 1, "h": 1, "lines": [], "rules": []}] * 2)
         self.assertIn("scansione", self.edited[-1][1])
 
     def test_too_many_pages(self):
-        self.prep(pages=hal.SCRIPT_MAX_PAGES + 1)
+        self.prep(stdout=json.dumps({"error": "pages", "pages": hal.SCRIPT_MAX_PAGES + 1}))
         self.assertIn("troppe pagine", self.edited[-1][1])
 
     def test_too_long(self):
-        with patch.object(hal, "SCRIPT_MAX_CHARS", 100):
+        with patch.object(hal, "SCRIPT_MAX_CHARS", 60):
             self.prep()
         self.assertIn("troppo lungo", self.edited[-1][1])
 
     def test_chat_source_downloaded_from_telegram(self):
         self.requests["pending_scripts"]["k"]["source"] = {"origin": "chat", "file_id": "F", "name": "C.pdf"}
         with patch.object(hal, "tg_download_file", return_value=b"%PDF-1.4") as dl:
-            hal.do_script_prep("k", msg_id=5, runner=_fake_poppler(_SCRIPT_TEXT))
+            hal.do_script_prep("k", msg_id=5, runner=_fake_extractor())
         dl.assert_called_once_with("F")
 
     def fake_translation(self, segs, src, dst, title, speakers, progress=None, model=None):
@@ -9394,13 +9488,14 @@ class TestScriptPrepAndTranslate(_ScriptFlowFixture):
              patch.object(hal, "drive_upload_pdf", side_effect=lambda n, d, f: uploaded.update(name=n, data=d, folder=f)
                           or "https://drive.google.com/file/d/z/view"):
             hal.do_script_translate("k", msg_id=5)
-        self.assertEqual(uploaded["name"], "ARRIVAL - IT-EN.pdf")
-        self.assertTrue(uploaded["data"].startswith(b"%PDF"))
+        self.assertEqual(uploaded["name"], "ARRIVAL - EN-IT.pdf")
+        self.assertEqual(uploaded["data"], b"%PDF-rendered")
+        self.assertEqual(self.rendered[0][2:], ("ARRIVAL", "en", "it"))
         text, kw = self.edited[-1][1], self.edited[-1][2]
         self.assertIn("Traduzioni", text)
         self.assertEqual(self.buttons(kw["reply_markup"])[0]["url"], "https://drive.google.com/file/d/z/view")
-        self.assertIn("IAN", self.speakers)
-        self.assertNotIn("COLONNELLO WEBER (CONT'D)", self.speakers)
+        self.assertEqual(self.speakers, ["MILDRED", "RED"])
+        self.assertIn("pagina 5 dell'originale", text.lower())
         self.assertEqual(self.state["claude_script_costs"]["translations"], 1)
         self.assertNotIn("k", self.requests["pending_scripts"])
         self.assertFalse(os.path.exists(os.path.join(hal.SCRIPT_WORK_DIR, "k")))
@@ -9410,7 +9505,7 @@ class TestScriptPrepAndTranslate(_ScriptFlowFixture):
         with patch.object(hal, "translate_screenplay", side_effect=self.fake_translation), \
              patch.object(hal, "tg_send_document", return_value=True) as send_doc:
             hal.do_script_translate("k", msg_id=5)
-        self.assertEqual(send_doc.call_args[0][0], "ARRIVAL - IT-EN.pdf")
+        self.assertEqual(send_doc.call_args[0][0], "ARRIVAL - EN-IT.pdf")
         self.assertIn("qui sotto", self.edited[-1][1])
 
     def test_upload_failure_falls_back_to_chat(self):

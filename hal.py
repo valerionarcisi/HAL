@@ -9720,115 +9720,351 @@ def tg_delete_message(message_id):
     return tg_request("deleteMessage", {"chat_id": TELEGRAM_CHAT_ID, "message_id": message_id})
 
 
-# --- PDF text -> screenplay elements ----------------------------------------------
+# --- PDF -> screenplay blocks (PyMuPDF, positions and fonts) ------------------------
+# Text is read line by line with x/y and font, so blocks are told apart by
+# their indent from the page's left margin (odd and even pages differ), the
+# way screenplay software lays them out. Hidden text that a plain text dump
+# would include (other scripts left in the file) is not read.
+
+# Runs in a child process with memory/CPU limits: the PDF is untrusted and
+# MuPDF is C code, so a malicious file can at worst kill that child.
+_SCRIPT_EXTRACTOR = r'''
+import json, sys
+import pymupdf
+doc = pymupdf.open(sys.argv[1])
+if doc.needs_pass:
+    print(json.dumps({"error": "encrypted"})); sys.exit(0)
+if len(doc) > int(sys.argv[2]):
+    print(json.dumps({"error": "pages", "pages": len(doc)})); sys.exit(0)
+pages = []
+for page in doc:
+    lines = []
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            spans = [[round(s["bbox"][0], 2), round(s["bbox"][1], 2), round(s["bbox"][2], 2), round(s["bbox"][3], 2),
+                      round(s["size"], 2), bool(s["flags"] & 16 or "bold" in s["font"].lower()), s["text"]]
+                     for s in line["spans"] if s["text"]]
+            if any(s[6].strip() for s in spans):
+                lines.append(spans)
+    rules = []
+    for drawing in page.get_drawings():
+        for item in drawing["items"]:
+            if item[0] == "l" and abs(item[1].y - item[2].y) < 0.8 and abs(item[2].x - item[1].x) > 2:
+                rules.append([min(item[1].x, item[2].x), max(item[1].x, item[2].x), item[1].y])
+            elif item[0] == "re" and item[1].height < 1.5 and item[1].width > 2:
+                rules.append([item[1].x0, item[1].x1, (item[1].y0 + item[1].y1) / 2])
+    pages.append({"w": page.rect.width, "h": page.rect.height, "lines": lines, "rules": rules[:3000]})
+print(json.dumps({"pages": pages}))
+'''
+
+
+def _limit_child_resources():
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024 * 1024, 1536 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_CPU, (120, 120))
+
+
+def extract_pdf_layout(pdf_path, runner=subprocess.run):
+    """Pages of positioned text spans: [{"w", "h", "lines": [[x0, y0, x1, y1, size, bold, text], ...],
+    "rules": [[x0, x1, y], ...]}]. Raises ValueError for unreadable, locked or too long PDFs."""
+    out = runner([sys.executable, "-I", "-c", _SCRIPT_EXTRACTOR, pdf_path, str(SCRIPT_MAX_PAGES)],
+                 capture_output=True, text=True, timeout=180, preexec_fn=_limit_child_resources)
+    if out.returncode != 0:
+        log.info(f"script: extractor failed rc={out.returncode}")
+        raise ValueError("not a readable PDF")
+    try:
+        data = json.loads(out.stdout)
+    except ValueError:
+        raise ValueError("not a readable PDF")
+    if data.get("error") == "pages":
+        raise ValueError(f"too many pages ({data.get('pages')})")
+    if data.get("error"):
+        raise ValueError(data["error"])
+    return data["pages"]
+
 
 _SCENE_HEADING = re.compile(
-    r"^(?:\d+[A-Z]?[.)]?\s+)?(?:INT|EXT|EST|I/E|E/I|INT\.?\s*/\s*EXT|INTERNO|ESTERNO|INTÉRIEUR|EXTÉRIEUR|INTERIOR|EXTERIOR)"
-    r"[.\s/-]", re.I)
-_SCENE_NUMBERS = re.compile(r"^\d+[A-Z]?[.)]?\s+|\s+\d+[A-Z]?[.)]?$")
-_TRANSITION = re.compile(r"^[A-ZÀ-Ý' .]+(?:TO|SU|A|SUR):$|^(?:FADE (?:IN|OUT)|DISSOLVENZA|STACCO|FINE|THE END|CUT TO)\b.*$")
-_PAGE_NOISE = re.compile(
-    r"^\s*(?:\d+\.?|\(?(?:CONTINUED|CONTINUA|CONTINUES|SEGUE|MORE|CONT'D|CONTINUÁ|SIGUE)\)?:?|"
-    r"\d+\s*(?:CONTINUED|CONTINUA)\s*:?)\s*$", re.I)
+    r"^(?:INT|EXT|EST|I/E|E/I|INT\.?\s*/\s*EXT|INTERNO|ESTERNO|INTÉRIEUR|EXTÉRIEUR|INTERIOR|EXTERIOR)[.\s/-]", re.I)
+_SCENE_NUMBER = re.compile(r"^[A-Z]?\d{1,4}[A-Z]{0,2}\.?$")
+_INLINE_SCENE_NUMBER = re.compile(r"^([A-Z]?\d{1,4}[A-Z]{0,2})\.?\s+(?=\S)|\s+([A-Z]?\d{1,4}[A-Z]{0,2})\.?$")
+_PAGE_NUMBER = re.compile(r"^\(?\d{1,4}\.?\)?$")
+_LAYOUT_NOISE = re.compile(r"^\(?(?:MORE|CONTINUED|CONTINUA|SEGUE|CONT'D|CONT’D|CONTINUES|SIGUE|CONTINUÁ)\)?:?$|"
+                           r"^\(?(?:CONTINUED|CONTINUA)\)?:?\s*\(?\d+\)?$", re.I)
+_TRANSITION_TEXT = re.compile(r"^(?:[A-ZÀ-Ý' .]+(?:TO|SU|A|SUR):|FADE (?:IN|OUT)\.?|DISSOLVENZA.*|STACCO.*|"
+                              r"FINE\.?|THE END\.?)$")
+SCRIPT_BLOCK_WRAP_DEFAULT = {"heading": 61, "action": 61, "transition": 61, "dialogue": 40, "paren": 26,
+                             "character": 40, "title": 61}
 
 
-def extract_pdf_text(pdf_path, runner=subprocess.run):
-    """(page_count, layout text) of a PDF via poppler. The PDF is untrusted: it
-    is only parsed into text, with time and page limits."""
-    info = runner(["pdfinfo", pdf_path], capture_output=True, text=True, timeout=30)
-    m = re.search(r"^Pages:\s+(\d+)", info.stdout or "", re.M)
-    if info.returncode != 0 or not m:
-        raise ValueError("not a readable PDF")
-    pages = int(m.group(1))
-    if pages > SCRIPT_MAX_PAGES:
-        raise ValueError(f"too many pages ({pages})")
-    out = runner(["pdftotext", "-layout", "-enc", "UTF-8", "-l", str(SCRIPT_MAX_PAGES), pdf_path, "-"],
-                 capture_output=True, text=True, timeout=120)
-    if out.returncode != 0:
-        raise ValueError("pdftotext failed")
-    return pages, out.stdout
+def _mode(values, default=None, ndigits=1):
+    counts = {}
+    for v in values:
+        key = round(v, ndigits)
+        counts[key] = counts.get(key, 0) + 1
+    return max(counts, key=lambda k: (counts[k], -k)) if counts else default
 
 
-def _is_upper_cue(text):
+def _is_upper_text(text):
     letters = [c for c in text if c.isalpha()]
-    return bool(letters) and sum(c.isupper() for c in letters) >= 0.8 * len(letters) and len(text) <= 60
+    return bool(letters) and sum(c.isupper() for c in letters) >= 0.8 * len(letters)
 
 
-def _edge_positions(page, top=3, bottom=4):
-    """Indexes of the first and last few non-empty lines: where headers and footers sit."""
-    filled = [n for n, line in enumerate(page) if line.strip()]
-    return set(filled[:top] + filled[-bottom:])
+def _page_rows(lines, size):
+    """All spans of a page grouped by height into visual rows (PDF 'lines' can
+    hold a single letter of letter-spaced titles, or a whole row)."""
+    spans, seen = [], []
+    for s in sorted((s for line in lines for s in line), key=lambda s: (s[1], s[0])):
+        # The same text drawn twice in the same place (fake bold, duplicated
+        # layers) is one line, not an overprint.
+        if any(t[6] == s[6] and abs(t[0] - s[0]) < 1 and abs(t[1] - s[1]) < 1 for t in seen[-12:]):
+            continue
+        seen.append(s)
+        spans.append(s)
+    rows = []
+    for s in spans:
+        if rows and abs(s[1] - rows[-1][0][1]) < 0.4 * size:
+            rows[-1].append(s)
+        else:
+            rows.append([s])
+    return rows
 
 
-def _page_furniture(pages):
-    """Lines repeated at the top or bottom of most pages (running headers,
-    footers, watermarks): not part of the story, so never translated."""
-    if len(pages) < 3:
+def _span_runs(spans, char_w):
+    """Split a visual row into runs where spans are more than ~2 characters apart
+    (a scene number in the margin, or a page number sharing the row).
+    Returns (runs, overprinted): overprinted when two spans cover the same place."""
+    runs, cur, overprinted = [], [], False
+    for s in sorted(spans, key=lambda s: s[0]):
+        if cur and s[6].strip() and s[0] < cur[-1][2] - 1.5 * char_w:
+            overprinted = True
+        last = next((c for c in reversed(cur) if c[6].strip()), None)
+        letter_spaced = last is not None and len(last[6].strip()) == 1 and len(s[6].strip()) == 1
+        if cur and s[0] - cur[-1][2] > (6 if letter_spaced else 2.2) * char_w and s[6].strip():
+            runs.append(cur)
+            cur = []
+        if s[6].strip() or cur:
+            cur.append(s)
+    if cur:
+        runs.append(cur)
+    return runs, overprinted
+
+
+def _run_to_line(run, char_w):
+    text, prev = "", None
+    for s in run:
+        if prev is not None and s[6] and not s[6][0].isspace() and text and not text[-1].isspace():
+            letters = len(prev[6].strip()) == 1 and len(s[6].strip()) == 1
+            if s[0] - prev[2] > (3 if letters else 0.8) * char_w:
+                text += " "
+        text += s[6]
+        prev = s
+    lead = len(text) - len(text.lstrip())
+    text = text.strip()
+    x0 = run[0][0] + lead * char_w
+    first = next(s for s in run if s[6].strip())
+    return {"x0": x0, "x1": run[-1][2], "y0": min(s[1] for s in run), "y1": max(s[3] for s in run),
+            "size": first[4], "bold": all(s[5] for s in run if s[6].strip()), "text": text}
+
+
+def _line_underlines(line, rules, char_w):
+    """Character ranges [start, end) of `line` with a rule drawn under them."""
+    ranges = []
+    for rx0, rx1, ry in rules:
+        if line["y1"] - 3 <= ry <= line["y1"] + 2.5 and rx1 > line["x0"] and rx0 < line["x1"]:
+            start = max(0, round((max(rx0, line["x0"]) - line["x0"]) / char_w))
+            end = min(len(line["text"]), round((min(rx1, line["x1"]) - line["x0"]) / char_w))
+            if end > start:
+                ranges.append([start, end])
+    return sorted(ranges)
+
+
+def _overlapping_lines(lines):
+    """True when two text lines sit on top of each other (overprinted or garbled pages)."""
+    for i, a in enumerate(lines):
+        for b in lines[i + 1:]:
+            if b["y0"] > a["y1"]:
+                continue
+            v = min(a["y1"], b["y1"]) - max(a["y0"], b["y0"])
+            h = min(a["x1"], b["x1"]) - max(a["x0"], b["x0"])
+            if v > 0.5 * min(a["y1"] - a["y0"], b["y1"] - b["y0"]) and h > 3 * (a["x1"] - a["x0"]) / max(1, len(a["text"])):
+                return True
+    return False
+
+
+def analyze_script_layout(pages):
+    """Positioned PDF text -> {"meta": layout measures, "blocks": [...], "overlap_pages": [n, ...]}.
+
+    A block is {"id", "kind", "lines", "underlines", "page", "scene"}, kind one of
+    heading, action, character, paren, dialogue, transition. Pages whose text is
+    overprinted are not read (listed in overlap_pages); page numbers, (MORE),
+    CONTINUED and running headers/footers repeated on most pages are dropped."""
+    sizes, widths = [], []
+    for p in pages:
+        for spans in p["lines"]:
+            for s in spans:
+                if s[6].strip():
+                    sizes.append(s[4])
+                    if len(s[6]) >= 8:
+                        widths.append((s[2] - s[0]) / len(s[6]))
+    if not sizes:
+        return {"meta": {}, "blocks": [], "overlap_pages": []}
+    size = _mode(sizes, 12.0)
+    widths.sort()
+    char_w = widths[len(widths) // 2] if widths else size * 0.6
+
+    page_lines, overlap_pages, numbers = [], [], []
+    for n, p in enumerate(pages, 1):
+        lines, overprinted = [], False
+        for row in _page_rows(p["lines"], size):
+            runs, over = _span_runs(row, char_w)
+            overprinted = overprinted or over
+            for run in runs:
+                line = _run_to_line(run, char_w)
+                if line["text"]:
+                    lines.append(line)
+        if overprinted or _overlapping_lines(lines):
+            overlap_pages.append(n)
+            lines = []
+        kept = []
+        for line in lines:
+            in_band = line["y0"] < 0.12 * p["h"] or line["y0"] > 0.9 * p["h"]
+            if in_band and _PAGE_NUMBER.match(line["text"]):
+                numbers.append((line["x1"], line["y0"]))
+                continue
+            if _LAYOUT_NOISE.match(line["text"]):
+                continue
+            line["underlines"] = _line_underlines(line, p.get("rules", []), char_w)
+            kept.append(line)
+        page_lines.append(kept)
+
+    furniture = _repeated_furniture(page_lines, pages)
+    for lines in page_lines:
+        lines[:] = [l for l in lines if (l["text"], round(l["y0"])) not in furniture]
+
+    # Scene numbers: short numeric runs sharing the row of a scene heading.
+    for lines in page_lines:
+        for line in lines:
+            line["scene_number"] = bool(_SCENE_NUMBER.match(line["text"])) and any(
+                o is not line and abs(o["y0"] - line["y0"]) < 0.5 * size and not _SCENE_NUMBER.match(o["text"])
+                for o in lines)
+
+    lefts = [min((l["x0"] for l in lines if not l["scene_number"]), default=None) for lines in page_lines]
+    parity_left = {}
+    for parity in (0, 1):
+        vals = [x for i, x in enumerate(lefts) if x is not None and i % 2 == parity]
+        parity_left[parity] = _mode(vals, None) if vals else None
+    fallback_left = _mode([x for x in lefts if x is not None], 72.0)
+
+    blocks, measures = [], {"indent": {}, "lens": {}, "scene_x": [], "top": [], "bottom": [], "leading": []}
+    speaker = None
+    for i, lines in enumerate(page_lines):
+        left = parity_left.get(i % 2) or fallback_left
+        if lefts[i] is not None and lefts[i] < left - char_w:
+            left = lefts[i]
+        prev, cur, open_paren = None, None, False
+        scene_marks = [l for l in lines if l["scene_number"]]
+        body = [l for l in lines if not l["scene_number"]]
+        if body:
+            measures["top"].append(body[0]["y0"])
+            measures["bottom"].append(body[-1]["y1"])
+        for line in body:
+            rel = (line["x0"] - left) / char_w
+            text = line["text"]
+            if rel < 5:
+                stripped = _INLINE_SCENE_NUMBER.sub("", text).strip()
+                if (line["bold"] or _SCENE_HEADING.match(stripped)) and _is_upper_text(stripped):
+                    kind = "heading"
+                elif _TRANSITION_TEXT.match(text):
+                    kind = "transition"
+                else:
+                    kind = "action"
+            elif _TRANSITION_TEXT.match(text) and rel >= 30:
+                kind = "transition"
+            elif text.startswith("(") or (open_paren and prev is not None and prev["kind"] == "paren"):
+                kind = "paren"
+            elif rel >= 18 and _is_upper_text(text) and len(text) <= 60 and not text.endswith("."):
+                kind = "character"
+            else:
+                kind = "dialogue"
+            if kind == "paren":
+                open_paren = text.count("(") > text.count(")") or (open_paren and ")" not in text)
+            else:
+                open_paren = False
+            line["kind"] = kind
+            gap = line["y0"] - prev["y0"] if prev else None
+            if gap is not None and 0.6 * size < gap < 1.6 * size:
+                measures["leading"].append(gap)
+            new_block = (cur is None or kind != cur["kind"] or kind in ("character", "heading", "transition")
+                         or gap is None or gap > 1.6 * size)
+            if new_block:
+                scene = None
+                if kind == "heading":
+                    m = _INLINE_SCENE_NUMBER.search(text)
+                    marks = [s["text"].rstrip(".") for s in scene_marks if abs(s["y0"] - line["y0"]) < 0.5 * size]
+                    scene = marks[0] if marks else ((m.group(1) or m.group(2)) if m else None)
+                    for s in scene_marks:
+                        if abs(s["y0"] - line["y0"]) < 0.5 * size:
+                            measures["scene_x"].append(s["x0"] - left)
+                if kind == "character":
+                    speaker = speaker_name(text)
+                cur = {"id": len(blocks), "kind": kind, "lines": [], "underlines": [], "page": i + 1,
+                       "scene": scene, "speaker": speaker if kind in ("dialogue", "paren") else None,
+                       "x": round(line["x0"] - left, 2)}
+                blocks.append(cur)
+                measures["indent"].setdefault(kind, []).append(line["x0"] - left)
+            if kind == "heading":
+                text = _INLINE_SCENE_NUMBER.sub("", text).strip() or text
+            cur["lines"].append(text)
+            cur["underlines"].append(line.get("underlines", []))
+            measures["lens"].setdefault(kind, []).append((i + 1, len(text)))
+            prev = line
+
+    # Title and cover pages come before the first scene heading: their text is
+    # laid out freely, so it keeps its own position and is translated as plain text.
+    first_scene_page = min((b["page"] for b in blocks if b["kind"] == "heading"), default=None)
+    if first_scene_page:
+        for b in blocks:
+            if b["page"] < first_scene_page:
+                b["kind"], b["speaker"] = "title", None
+
+    w = _mode([p["w"] for p in pages], 612.0)
+    h = _mode([p["h"] for p in pages], 792.0)
+    indents = {k: _mode(v, 0.0) for k, v in measures["indent"].items()}
+    defaults = {"heading": 0.0, "action": 0.0, "dialogue": 10 * char_w, "paren": 16 * char_w,
+                "character": 22 * char_w}
+    wrap = {}
+    for kind, default in SCRIPT_BLOCK_WRAP_DEFAULT.items():
+        # Measured on story pages only (title pages are laid out freely).
+        lens = sorted(n for page, n in measures["lens"].get(kind, []) if page >= (first_scene_page or 0))
+        wrap[kind] = max(12, lens[int(len(lens) * 0.95)]) if len(lens) >= 20 else default
+    scene_x = sorted(measures["scene_x"])
+    meta = {
+        "page_w": w, "page_h": h, "size": size, "char_w": char_w,
+        "leading": _mode(measures["leading"], round(size * 1.0, 1), 2),
+        "left": parity_left.get(0) or fallback_left,
+        "indent": {k: indents.get(k, defaults.get(k, 0.0)) for k in ("heading", "action", "dialogue", "paren",
+                                                                     "character", "transition")},
+        "wrap": wrap,
+        "top": min(_mode(measures["top"], 72.0), 0.2 * h),
+        "bottom": max(_mode([b for b in measures["bottom"]], h - 72.0, 0), 0.8 * h),
+        "scene_left": scene_x[0] if scene_x and scene_x[0] < 0 else None,
+        "scene_right": scene_x[-1] if scene_x and scene_x[-1] > 0 else None,
+        "page_number_x1": _mode([x for x, _ in numbers], None) if numbers else None,
+        "page_number_y": _mode([y for _, y in numbers], None) if numbers else None,
+    }
+    return {"meta": meta, "blocks": blocks, "overlap_pages": overlap_pages}
+
+
+def _repeated_furniture(page_lines, pages):
+    """(text, y) of lines repeated at the same height on most pages: running
+    headers, footers, watermarks. Not story text, so never translated."""
+    if len(page_lines) < 3:
         return set()
     counts = {}
-    for page in pages:
-        for text in {page[n].strip() for n in _edge_positions(page)}:
-            counts[text] = counts.get(text, 0) + 1
-    return {t for t, c in counts.items() if c >= 3 and c >= len(pages) * 0.5}
-
-
-def parse_screenplay(text):
-    """Layout text -> list of elements, in reading order:
-    {"kind": "heading"|"action"|"transition", "text": str} or
-    {"kind": "dialogue", "speaker": str, "parts": [["paren"|"line", str], ...]}.
-    Indentation tells the parts apart, the way screenplay software lays them out."""
-    pages = [[raw.rstrip() for raw in page.split("\n") if not _PAGE_NOISE.match(raw.rstrip())]
-             for page in text.split("\f")]
-    furniture = _page_furniture(pages)
-    lines = []
-    for page in pages:
-        edges = _edge_positions(page)
-        lines += ["" if n in edges and line.strip() in furniture else line for n, line in enumerate(page)]
-    indents = [len(l) - len(l.lstrip()) for l in lines if l.strip()]
-    if not indents:
-        return []
-    base = min(indents)
-    dialogue_min = base + 6
-    cue_min = base + 10
-
-    elements, i = [], 0
-    while i < len(lines):
-        line = lines[i]
-        if not line.strip():
-            i += 1
-            continue
-        indent = len(line) - len(line.lstrip())
-        stripped = line.strip()
-        nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        nxt_indent = len(nxt) - len(nxt.lstrip())
-        if (indent >= cue_min and _is_upper_cue(stripped) and nxt.strip()
-                and base + 3 <= nxt_indent <= indent - 6):
-            parts, i = [], i + 1
-            while i < len(lines) and lines[i].strip():
-                part = lines[i].strip()
-                if part.startswith("(") and (not parts or parts[-1][0] != "paren" or parts[-1][1].endswith(")")):
-                    parts.append(["paren", part])
-                elif parts and parts[-1][0] == "paren" and not parts[-1][1].endswith(")"):
-                    parts[-1][1] += " " + part
-                elif parts and parts[-1][0] == "line":
-                    parts[-1][1] += " " + part
-                else:
-                    parts.append(["line", part])
-                i += 1
-            elements.append({"kind": "dialogue", "speaker": stripped, "parts": parts})
-            continue
-        block = []
-        while i < len(lines) and lines[i].strip():
-            block.append(lines[i].strip())
-            i += 1
-        joined = " ".join(block)
-        if indent < dialogue_min and _SCENE_HEADING.match(joined):
-            elements.append({"kind": "heading", "text": _SCENE_NUMBERS.sub("", joined).strip()})
-        elif len(block) == 1 and _TRANSITION.match(joined) and _is_upper_cue(joined):
-            elements.append({"kind": "transition", "text": joined})
-        else:
-            elements.append({"kind": "action", "text": joined})
-    return elements
+    for lines in page_lines:
+        for key in {(l["text"], round(l["y0"])) for l in lines}:
+            counts[key] = counts.get(key, 0) + 1
+    return {k for k, c in counts.items() if c >= 3 and c >= 0.5 * len(page_lines)}
 
 
 def speaker_name(cue):
@@ -9836,16 +10072,14 @@ def speaker_name(cue):
     return re.sub(r"\s*\(.*$", "", cue).strip() or cue.strip()
 
 
-def screenplay_segments(elements):
-    """Flat [(seg_id, kind, speaker, text)] of everything to translate."""
-    segs = []
-    for e in elements:
-        if e["kind"] == "dialogue":
-            for kind, text in e["parts"]:
-                segs.append((len(segs), kind, speaker_name(e["speaker"]), text))
-        else:
-            segs.append((len(segs), e["kind"], "", e["text"]))
-    return segs
+_SEGMENT_KIND = {"heading": "heading", "action": "action", "transition": "transition", "dialogue": "line",
+                 "paren": "paren", "title": "action"}
+
+
+def script_segments(blocks):
+    """[(block_id, kind, speaker, text)] for every block to translate (character names are not)."""
+    return [(b["id"], _SEGMENT_KIND[b["kind"]], b.get("speaker") or "", " ".join(b["lines"]))
+            for b in blocks if b["kind"] in _SEGMENT_KIND]
 
 
 _STOPWORDS = {
@@ -9915,9 +10149,10 @@ def script_model_price(model=None):
 
 
 def chunk_segments(segs, max_chars=SCRIPT_CHUNK_CHARS):
+    """Chunks of about max_chars, cut at a scene heading when one comes after 60% of the size."""
     chunks, cur, size = [], [], 0
     for seg in segs:
-        if cur and size + len(seg[3]) > max_chars:
+        if cur and (size + len(seg[3]) > max_chars or (seg[1] == "heading" and size > 0.6 * max_chars)):
             chunks.append(cur)
             cur, size = [], 0
         cur.append(seg)
@@ -10066,11 +10301,16 @@ def translate_screenplay(segs, src, dst, title, speakers, progress=None, model=N
     `progress(done_chunks, total_chunks)` is called after each chunk."""
     model = model or SCRIPT_TRANSLATE_MODEL
     chunks = chunk_segments(segs)
-    translations, tin, tout, cost, context = {}, 0, 0, 0.0, []
+    translations, tin, tout, cost, context, scene = {}, 0, 0, 0.0, [], None
     for n, chunk in enumerate(chunks, 1):
-        got, a, b, c = _script_translate_bisect(chunk, context, src, dst, title, speakers, model)
+        # A chunk that starts mid-scene gets the scene's heading as context.
+        lead = [scene] if scene and chunk[0][1] != "heading" and scene not in context else []
+        got, a, b, c = _script_translate_bisect(chunk, lead + context, src, dst, title, speakers, model)
         translations.update(got)
         tin, tout, cost = tin + a, tout + b, cost + c
+        for s in chunk:
+            if s[1] == "heading":
+                scene = (s[3], got.get(s[0], ""))
         context = [(s[3], got[s[0]]) for s in chunk[-6:] if s[0] in got]
         if progress:
             progress(n, len(chunks))
@@ -10078,65 +10318,18 @@ def translate_screenplay(segs, src, dst, title, speakers, progress=None, model=N
             "cost_usd": cost, "model": model}
 
 
-# --- Bilingual PDF (layout A approved by Valerio; phone-sized, stdlib only) ---------
-# Courier ~12 pt on a narrow page; every block in the original with its
-# translation right under it in brown-grey italics; character name centred once;
-# parentheticals centred; small running header "title · EN → IT" + page number.
+# --- Bilingual PDF (layout approved by Valerio on Three Billboards) -------------------
+# Same page size, font size, line spacing and indents as the original. Each
+# block is copied line by line, the translation follows it wrapped to the
+# block's width in brown-grey italics; character names once, untranslated, and
+# never left alone at the bottom of a page; scene numbers on both sides of a
+# heading; new page number top right; a small grey [N] where original page N starts.
 
-PDF_PAGE_W, PDF_PAGE_H = 360.0, 640.0
-PDF_MARGIN = 18.0
-PDF_FONT_SIZE = 12.0
-PDF_LEADING = 14.5
-PDF_CHAR_W = PDF_FONT_SIZE * 0.6  # Courier: every glyph is 600/1000 em wide
-PDF_COLS = int((PDF_PAGE_W - 2 * PDF_MARGIN) / PDF_CHAR_W)
-PDF_DIALOGUE_INDENT = 4
-PDF_HEADER_SIZE = 7.5
-_PDF_FONTS = {"R": "Courier", "B": "Courier-Bold", "I": "Courier-Oblique"}
-_PDF_SOURCE_COLOR = "0 0 0"
-_PDF_TRANSLATION_COLOR = "0.478 0.416 0.333"  # #7a6a55
-_PDF_HEADER_COLOR = "0.45 0.45 0.45"
-_PDF_ASCII_FALLBACK = {"→": "->", "←": "<-", "↔": "<->", "≈": "~", "≠": "!=", "≤": "<=", "≥": ">="}
-
-# Cue extensions in the target language (V.O. / O.S. → F.C. and back).
-_CUE_EXTENSIONS = {
-    "it": {"V.O.": "F.C.", "O.S.": "F.C.", "O.C.": "F.C.", "VO": "F.C.", "OS": "F.C.", "CONT'D": "CONT.",
-           "CONT’D": "CONT.", "CONTD": "CONT.", "PHONE": "AL TELEFONO", "ON PHONE": "AL TELEFONO",
-           "INTO PHONE": "AL TELEFONO", "FILTERED": "FILTRATA"},
-    "en": {"F.C.": "O.S.", "FC": "O.S.", "FUORI CAMPO": "O.S.", "VOCE FUORI CAMPO": "V.O.", "V.F.C.": "V.O.",
-           "CONT.": "CONT'D", "CONTINUA": "CONT'D", "AL TELEFONO": "ON PHONE", "AL TEL.": "ON PHONE"},
-}
-
-
-def translate_cue(cue, dst):
-    """'MARTY (V.O.) (CONT'D)' -> ('MARTY (V.O.) (CONT'D)', 'MARTY (F.C.) (CONT.)') for dst='it';
-    the second item is None when no extension changes."""
-    name = speaker_name(cue)
-    extensions = re.findall(r"\(([^)]*)\)", cue[len(name):])
-    if not extensions:
-        return cue.strip(), None
-    table = _CUE_EXTENSIONS.get(dst, {})
-    mapped = [table.get(e.strip().upper(), e.strip()) for e in extensions]
-    if [m.upper() for m in mapped] == [e.strip().upper() for e in extensions]:
-        return cue.strip(), None
-    return cue.strip(), f"{name} " + " ".join(f"({m})" for m in mapped)
-
-
-def _pdf_text(s):
-    """Escaped PDF string bytes in WinAnsi (cp1252); characters it lacks are
-    approximated, so the standard Courier fonts can print them."""
-    s = unicodedata.normalize("NFC", s)
-    for ch, ascii_form in _PDF_ASCII_FALLBACK.items():
-        s = s.replace(ch, ascii_form)
-    out = []
-    for ch in s:
-        try:
-            ch.encode("cp1252")
-            out.append(ch)
-        except UnicodeEncodeError:
-            base = unicodedata.normalize("NFKD", ch).encode("ascii", "ignore").decode()
-            out.append(base or "?")
-    raw = "".join(out).encode("cp1252")
-    return raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+SCRIPT_FONT_DIR = os.environ.get("SCRIPT_FONT_DIR", "/usr/share/fonts/opentype/courier-prime")
+_SCRIPT_TRANSLATION_RGB = (0x7a / 255, 0x6a / 255, 0x55 / 255)
+_SCRIPT_MARK_RGB = (0.6, 0.6, 0.6)
+_SCRIPT_NOTE = "[Pagina {n} dell'originale: testo sovrapposto, non leggibile. Non l'ho ricopiata.]"
+_SCRIPT_MISSING = "[traduzione mancante]"
 
 
 def _wrap(text, width):
@@ -10161,139 +10354,189 @@ def _wrap(text, width):
     return lines or [""]
 
 
-def _row(font, color, text, indent=0, center=False):
-    """One printable line: (font, color, column, text). Centred rows get their column here."""
-    if center:
-        indent = max(0, (PDF_COLS - len(text)) // 2)
-    return (font, color, indent, text)
+def _script_units(doc, translations):
+    """Blocks -> units of rows kept together on a page. A row is
+    {"kind", "style": "orig"|"tr"|"note", "text", "underlines", "scene", "orig_page"}."""
+    meta, units = doc["meta"], []
+    overlap = set(doc.get("overlap_pages", []))
+    seen_pages = set()
 
+    def page_marker(n):
+        if n in seen_pages:
+            return None
+        seen_pages.add(n)
+        return n
 
-def _layout_pairs(elements, translations, dst="it"):
-    """Each element -> a list of units; a unit is printable rows kept on one
-    page when it fits: a source part followed by its translation (the
-    character's name rides with the first one)."""
-    groups, seg_id = [], 0
-    missing = "[traduzione mancante]"
-    dialogue_width = PDF_COLS - 2 * PDF_DIALOGUE_INDENT
-
-    def pair(text, trans, font="R", indent=0, width=PDF_COLS, center=False):
-        rows = [_row(font, _PDF_SOURCE_COLOR, l, indent, center) for l in _wrap(text, width)]
-        rows += [_row("I", _PDF_TRANSLATION_COLOR, l, indent, center) for l in _wrap(trans or missing, width)]
-        return rows
-
-    for e in elements:
-        units = []
-        if e["kind"] == "dialogue":
-            original, translated_cue = translate_cue(e["speaker"], dst)
-            cue = [_row("B", _PDF_SOURCE_COLOR, l, center=True) for l in _wrap(original, PDF_COLS)]
-            if translated_cue:
-                cue += [_row("I", _PDF_TRANSLATION_COLOR, l, center=True) for l in _wrap(translated_cue, PDF_COLS)]
-            for kind, text in e["parts"]:
-                if kind == "paren":
-                    units.append(pair(text, translations.get(seg_id), width=dialogue_width, center=True))
-                else:
-                    units.append(pair(text, translations.get(seg_id), indent=PDF_DIALOGUE_INDENT,
-                                      width=dialogue_width))
-                seg_id += 1
-            units = [cue + units[0]] + units[1:] if units else [cue]
-        elif e["kind"] == "transition":
-            text, trans = e["text"], translations.get(seg_id) or missing
-            width = max(len(text), len(trans))
-            indent = max(0, PDF_COLS - min(width, PDF_COLS))
-            units.append(pair(text, trans, indent=indent, width=PDF_COLS - indent))
-            seg_id += 1
+    blocks = doc["blocks"]
+    pending_notes = sorted(overlap)
+    for b in blocks:
+        while pending_notes and pending_notes[0] < b["page"]:
+            n = pending_notes.pop(0)
+            units.append({"rows": [{"kind": "action", "style": "note", "text": l, "orig_page": page_marker(n) if i == 0 else None}
+                                   for i, l in enumerate(_wrap(_SCRIPT_NOTE.format(n=n), meta["wrap"]["action"]))],
+                          "kind": "note", "glue": False})
+        x = b.get("x") if b["kind"] == "title" else None
+        rows = [{"kind": b["kind"], "style": "orig", "text": line, "underlines": ul, "x": x,
+                 "scene": b.get("scene") if i == 0 else None}
+                for i, (line, ul) in enumerate(zip(b["lines"], b.get("underlines") or [[]] * len(b["lines"])))]
+        rows[0]["orig_page"] = page_marker(b["page"])
+        if b["kind"] in _SEGMENT_KIND:
+            width = meta["wrap"].get(b["kind"], SCRIPT_BLOCK_WRAP_DEFAULT[b["kind"]])
+            tr_x = x
+            if b["kind"] == "title":
+                width = max(len(l) for l in b["lines"]) + 8
+                tr_x = max(0.0, (x or 0.0) - 4 * meta["char_w"])
+            rows += [{"kind": b["kind"], "style": "tr", "text": l, "x": tr_x}
+                     for l in _wrap(translations.get(b["id"]) or _SCRIPT_MISSING, width)]
+        prev = units[-1] if units else None
+        if prev and prev["kind"] == "heading" and b["kind"] != "heading":
+            # A scene heading never ends a page alone: it rides with the next block.
+            prev["rows"] += [{"kind": b["kind"], "style": "spacer"}] + rows
+            prev["kind"] = b["kind"]
+            prev["glue"] = b["kind"] in ("character", "paren")
+        elif prev and prev.get("glue") and b["kind"] in ("paren", "dialogue"):
+            prev["rows"] += rows
+            prev["kind"] = b["kind"]
+            prev["glue"] = b["kind"] == "paren"
         else:
-            units.append(pair(e["text"], translations.get(seg_id), font="B" if e["kind"] == "heading" else "R"))
-            seg_id += 1
-        groups.append(units)
-    return groups
+            units.append({"rows": rows, "kind": b["kind"], "glue": b["kind"] in ("character", "paren")})
+    for n in pending_notes:
+        units.append({"rows": [{"kind": "action", "style": "note", "text": l, "orig_page": page_marker(n) if i == 0 else None}
+                               for i, l in enumerate(_wrap(_SCRIPT_NOTE.format(n=n), meta["wrap"]["action"]))],
+                      "kind": "note", "glue": False})
+    return units
 
 
-def _pdf_header_ops(title, src, dst, number):
-    """Small running header: 'title · EN → IT' on the left, the page number on the right.
-    The arrow comes from the standard Symbol font, which Courier lacks."""
-    y = PDF_PAGE_H - PDF_MARGIN + 2
-    cw = PDF_HEADER_SIZE * 0.6
-    left = title if len(title) <= 34 else title[:33] + "…"
-    left = f"{left} · {src.upper()} "
-    number_text = str(number)
-    x_num = PDF_PAGE_W - PDF_MARGIN - len(number_text) * cw
-    arrow_x = PDF_MARGIN + len(left) * cw
-    after_x = arrow_x + PDF_HEADER_SIZE * 0.987
-    return [
-        f"BT /FR {PDF_HEADER_SIZE:g} Tf {_PDF_HEADER_COLOR} rg {PDF_MARGIN:.1f} {y:.1f} Td (".encode()
-        + _pdf_text(left) + b") Tj ET",
-        f"BT /FS {PDF_HEADER_SIZE:g} Tf {_PDF_HEADER_COLOR} rg {arrow_x:.1f} {y:.1f} Td (\\256) Tj ET".encode(),
-        f"BT /FR {PDF_HEADER_SIZE:g} Tf {_PDF_HEADER_COLOR} rg {after_x:.1f} {y:.1f} Td ( {dst.upper()}) Tj ET".encode(),
-        f"BT /FR {PDF_HEADER_SIZE:g} Tf {_PDF_HEADER_COLOR} rg {x_num:.1f} {y:.1f} Td ({number_text}) Tj ET".encode(),
-        f"{_PDF_HEADER_COLOR} RG 0.4 w {PDF_MARGIN:.1f} {y - 4:.1f} m {PDF_PAGE_W - PDF_MARGIN:.1f} {y - 4:.1f} l S".encode(),
-    ]
+def layout_script_pages(doc, translations):
+    """Pure layout: a list of pages, each a list of drawing ops
+    ("text", x, baseline_y, style, size, rgb, text) / ("line", x0, y, x1)."""
+    meta = doc["meta"]
+    size, lead, cw = meta["size"], meta["leading"], meta["char_w"]
+    w, top, bottom, left = meta["page_w"], meta["top"], meta["bottom"], meta["left"]
+    capacity = max(4, int((bottom - top) / lead))
+    pages, ops, y = [], None, None
+
+    def new_page():
+        nonlocal ops, y
+        ops = []
+        pages.append(ops)
+        y = top
+        number = len(pages)
+        if number > 1:
+            label = f"{number}."
+            x1 = meta.get("page_number_x1") or (w - left + 4 * cw)
+            py = meta.get("page_number_y") or max(12.0, top - 3 * lead)
+            ops.append(("text", x1 - len(label) * cw, py + size, "R", size, (0, 0, 0), label))
+
+    def draw(row):
+        nonlocal y
+        kind, style = row["kind"], row["style"]
+        if style == "spacer":
+            y += lead
+            return
+        x = left + (row["x"] if row.get("x") is not None else meta["indent"].get(kind, 0.0))
+        baseline = y + size
+        if style == "orig":
+            font = "B" if kind in ("heading", "character") else "R"
+            ops.append(("text", x, baseline, font, size, (0, 0, 0), row["text"]))
+            glyph_w = size * 0.6  # Courier Prime advance, may differ from the source font's
+            for start, end in row.get("underlines") or []:
+                ops.append(("line", x + start * glyph_w, baseline + size * 0.18, x + end * glyph_w))
+            if row.get("scene"):
+                sl = meta.get("scene_left")
+                sr = meta.get("scene_right")
+                lx = left + (sl if sl is not None else -6 * cw)
+                rx = left + (sr if sr is not None else (meta["wrap"]["action"] + 3) * cw)
+                ops.append(("text", lx, baseline, "R", size, (0, 0, 0), row["scene"]))
+                ops.append(("text", rx, baseline, "R", size, (0, 0, 0), row["scene"]))
+        elif style == "tr":
+            ops.append(("text", x, baseline, "I", size, _SCRIPT_TRANSLATION_RGB, row["text"]))
+        else:
+            ops.append(("text", left, baseline, "I", size, _SCRIPT_MARK_RGB, row["text"]))
+        if row.get("orig_page"):
+            ops.append(("text", w - max(18.0, left * 0.45), baseline, "R", size * 0.75, _SCRIPT_MARK_RGB,
+                        f"[{row['orig_page']}]"))
+        y += lead
+
+    new_page()
+    for unit in units_with_breaks(_script_units(doc, translations), capacity):
+        rows = unit["rows"]
+        gap = (2 if rows[0]["kind"] == "heading" and rows[0]["style"] == "orig" else 1) * lead
+        if y > top and y + gap + len(rows) * lead > top + capacity * lead:
+            new_page()
+        elif y > top:
+            y += gap
+        for row in rows:
+            if row.get("page_break") and y > top:
+                new_page()
+            draw(row)
+    return pages
 
 
-def build_bilingual_pdf(elements, translations, title, src, dst):
-    """PDF bytes in layout A: alternating source/translation blocks on narrow pages."""
-    top = PDF_MARGIN + 14
-    max_lines = int((PDF_PAGE_H - top - PDF_MARGIN) / PDF_LEADING)
-    pages, cur = [], []
-    for units in _layout_pairs(elements, translations, dst):
-        if cur:
-            cur.append(None)
-        for rows in units:
-            if cur and len(cur) + len(rows) > max_lines and len(rows) <= max_lines:
-                pages.append(cur)
-                cur = []
-            for row in rows:
-                if len(cur) >= max_lines:
-                    pages.append(cur)
-                    cur = []
-                cur.append(row)
-    if cur or not pages:
-        pages.append(cur)
+def units_with_breaks(units, capacity):
+    """Units longer than a page are split into page-sized pieces at row
+    boundaries, never leaving a character name as the last row of a piece."""
+    out = []
+    for unit in units:
+        rows = unit["rows"]
+        if len(rows) <= capacity:
+            out.append(unit)
+            continue
+        start = 0
+        while start < len(rows):
+            end = min(len(rows), start + capacity)
+            while end < len(rows) and end - start > 1 and rows[end - 1]["style"] == "orig" and rows[end - 1]["kind"] == "character":
+                end -= 1
+            piece = [dict(r) for r in rows[start:end]]
+            if start:
+                piece[0]["page_break"] = True
+            out.append({**unit, "rows": piece})
+            start = end
+    return out
 
-    objects = []
 
-    def add(body):
-        objects.append(body)
-        return len(objects)
+_SCRIPT_FONT_FILES = {"R": "Courier Prime.otf", "B": "Courier Prime Bold.otf", "I": "Courier Prime Italic.otf"}
 
-    font_ids = {key: add(f"<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>".encode())
-                for key, name in _PDF_FONTS.items()}
-    font_ids["S"] = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>")
-    pages_id = add(b"")
-    page_ids = []
-    font_res = " ".join(f"/F{k} {v} 0 R" for k, v in font_ids.items())
-    for number, rows in enumerate(pages, 1):
-        ops = _pdf_header_ops(title, src, dst, number)
-        y = PDF_PAGE_H - top - PDF_FONT_SIZE
-        for n, row in enumerate(rows):
-            if row is None:
-                y -= PDF_LEADING * 0.6
-                continue
-            font, color, indent, text = row
-            ops.append(f"BT /F{font} {PDF_FONT_SIZE:g} Tf {color} rg {PDF_MARGIN + indent * PDF_CHAR_W:.1f} {y:.1f} Td (".encode()
-                       + _pdf_text(text) + b") Tj ET")
-            y -= PDF_LEADING
-        stream = zlib.compress(b"\n".join(ops))
-        content_id = add(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
-        page_ids.append(add(
-            f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {PDF_PAGE_W:g} {PDF_PAGE_H:g}] "
-            f"/Resources << /Font << {font_res} >> >> /Contents {content_id} 0 R >>".encode()))
-    objects[pages_id - 1] = (f"<< /Type /Pages /Count {len(page_ids)} /Kids ["
-                             + " ".join(f"{p} 0 R" for p in page_ids) + "] >>").encode()
-    info_id = add(b"<< /Title (" + _pdf_text(f"{title} - {src.upper()}-{dst.upper()}") + b") /Producer (HAL) >>")
-    catalog_id = add(f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode())
 
-    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-    offsets = []
-    for n, body in enumerate(objects, 1):
-        offsets.append(len(out))
-        out += f"{n} 0 obj\n".encode() + body + b"\nendobj\n"
-    xref = len(out)
-    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
-    out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
-    out += (f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R /Info {info_id} 0 R >>\n"
-            f"startxref\n{xref}\n%%EOF\n").encode()
-    return bytes(out)
+def _script_fonts():
+    """{style: font path} for Courier Prime (Unicode: typographic quotes, accents), or {} when missing."""
+    found = {k: os.path.join(SCRIPT_FONT_DIR, f) for k, f in _SCRIPT_FONT_FILES.items()}
+    return found if all(os.path.isfile(p) for p in found.values()) else {}
+
+
+_BASE14_FALLBACK = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "-",
+                                  "—": "--", "…": "..."})
+
+
+def render_script_pdf(doc, translations, title, src, dst):
+    """PDF bytes of the bilingual script (PyMuPDF only draws HAL's own text here)."""
+    import pymupdf
+    pages = layout_script_pages(doc, translations)
+    meta = doc["meta"]
+    fonts = _script_fonts()
+    if not fonts:
+        log.warning("script: Courier Prime not found, using the base Courier (no typographic quotes)")
+    base14 = {"R": "cour", "B": "cobo", "I": "coit"}
+    out = pymupdf.open()
+    for ops in pages:
+        page = out.new_page(width=meta["page_w"], height=meta["page_h"])
+        for style, path in fonts.items():
+            page.insert_font(fontname=f"cp{style}", fontfile=path)
+        for op in ops:
+            if op[0] == "text":
+                _, x, baseline, style, fsize, rgb, text = op
+                if fonts:
+                    page.insert_text((x, baseline), text, fontname=f"cp{style}", fontsize=fsize, color=rgb)
+                else:
+                    page.insert_text((x, baseline), text.translate(_BASE14_FALLBACK), fontname=base14[style],
+                                     fontsize=fsize, color=rgb)
+            else:
+                _, x0, y, x1 = op
+                page.draw_line((x0, y), (x1, y), color=(0, 0, 0), width=0.5)
+    out.set_metadata({"title": f"{title} - {src.upper()}-{dst.upper()}", "producer": "HAL"})
+    data = out.tobytes(garbage=3, deflate=True)
+    out.close()
+    return data
 
 
 def translated_file_name(source_name, src, dst):
@@ -10543,15 +10786,16 @@ def do_script_prep(key, msg_id=None, runner=subprocess.run):
     with open(pdf_path, "wb") as f:
         f.write(data)
     try:
-        pages, text = extract_pdf_text(pdf_path, runner=runner)
+        layout_pages = extract_pdf_layout(pdf_path, runner=runner)
     except subprocess.TimeoutExpired:
         return _script_fail(key, msg_id, "⚠️ Il PDF è troppo lento da leggere: lo lascio stare.", work_dir)
     except ValueError as e:
         log.info(f"script: unreadable PDF ({e})")
         return _script_fail(key, msg_id, (f"📏 Il copione ha troppe pagine: il massimo è {SCRIPT_MAX_PAGES}."
                                           if "pages" in str(e) else "⚠️ Non riesco a leggere questo PDF."), work_dir)
-    elements = parse_screenplay(text)
-    segs = screenplay_segments(elements)
+    doc = analyze_script_layout(layout_pages)
+    pages = len(layout_pages)
+    segs = script_segments(doc["blocks"])
     chars = sum(len(s[3]) for s in segs)
     if chars < 50:
         return _script_fail(key, msg_id, "🖼️ Questo PDF non ha testo da leggere (forse è una scansione): "
@@ -10562,12 +10806,14 @@ def do_script_prep(key, msg_id=None, runner=subprocess.run):
     src = detect_script_language(" ".join(s[3] for s in segs))
     dst = translation_direction(src)
     usd, _ = estimate_script_cost(segs)
-    with open(os.path.join(work_dir, "elements.json"), "w") as f:
-        json.dump(elements, f, ensure_ascii=False)
+    with open(os.path.join(work_dir, "script.json"), "w") as f:
+        json.dump(doc, f, ensure_ascii=False)
+    overlap = doc["overlap_pages"]
     entry.update(work_dir=work_dir, pages=pages, chars=chars, src=src, dst=dst,
-                 estimate=usd, model=SCRIPT_TRANSLATE_MODEL)
+                 estimate=usd, model=SCRIPT_TRANSLATE_MODEL, overlap_pages=overlap)
     _save_pending_script(key, entry)
-    log.info(f"script: prepared pages={pages} chars={chars} segments={len(segs)} src={src} dst={dst} est_usd={usd:.3f}")
+    log.info(f"script: prepared pages={pages} chars={chars} segments={len(segs)} src={src} dst={dst} "
+             f"overlap_pages={overlap} est_usd={usd:.3f}")
     dest = ("lo salvo su Drive in «Traduzioni» e ti mando il link" if gdrive_connected()
             else "te lo mando qui in chat")
     counts = f"Pagine: {pages} · caratteri: {chars:,}".replace(",", ".")
@@ -10576,6 +10822,8 @@ def do_script_prep(key, msg_id=None, runner=subprocess.run):
         f"Lingua: {LANG_NAMES.get(src, src)} → {LANG_NAMES[dst]}\n"
         f"Costo stimato: <b>{eur_text(usd)}</b> (modello {html.escape(SCRIPT_TRANSLATE_MODEL.split('/')[-1])})\n"
         f"Alla fine {dest}."
+        + (f"\n⚠️ {_overlap_text(overlap)}: il testo è sovrapposto e non si legge. Non le ricopio, "
+           f"le segnalo nel PDF." if overlap else "")
     )
     markup = {"inline_keyboard": [[{"text": "✅ Traduci", "callback_data": f"scr_go:{key}"},
                                    {"text": "❌ Annulla", "callback_data": f"scr_cancel:{key}"}]]}
@@ -10583,6 +10831,11 @@ def do_script_prep(key, msg_id=None, runner=subprocess.run):
         tg_edit_message(msg_id, text_out, reply_markup=markup)
     else:
         tg_send(text_out, reply_markup=markup)
+
+
+def _overlap_text(pages):
+    return (f"La pagina {pages[0]} dell'originale" if len(pages) == 1
+            else "Le pagine " + ", ".join(map(str, pages[:-1])) + f" e {pages[-1]} dell'originale")
 
 
 def _record_script_cost(result):
@@ -10606,14 +10859,15 @@ def do_script_translate(key, msg_id=None):
         return
     work_dir, source = entry["work_dir"], entry["source"]
     try:
-        with open(os.path.join(work_dir, "elements.json")) as f:
-            elements = json.load(f)
+        with open(os.path.join(work_dir, "script.json")) as f:
+            doc = json.load(f)
     except (OSError, ValueError):
         return _script_fail(key, msg_id, "⚠️ Ho perso il copione letto. Scrivi di nuovo /copione.", work_dir)
-    segs = screenplay_segments(elements)
+    segs = script_segments(doc["blocks"])
     src, dst = entry["src"], entry["dst"]
     out_name, title = translated_file_name(source["name"], src, dst)
-    speakers = list(dict.fromkeys(speaker_name(e["speaker"]) for e in elements if e["kind"] == "dialogue"))
+    speakers = list(dict.fromkeys(speaker_name(" ".join(b["lines"])) for b in doc["blocks"]
+                                  if b["kind"] == "character"))
     label = f"📝 Traduco <b>{html.escape(source['name'])}</b> ({src.upper()} → {dst.upper()})"
     last_edit = [0.0]
 
@@ -10631,9 +10885,16 @@ def do_script_translate(key, msg_id=None):
     if done == 0:
         return _script_fail(key, msg_id, "❌ L'AI non ha restituito nessuna traduzione. Riprova più tardi. "
                                          f"Speso: {eur_text(result['cost_usd'])}.", work_dir)
-    pdf = build_bilingual_pdf(elements, result["translations"], title, src, dst)
+    try:
+        pdf = render_script_pdf(doc, result["translations"], title, src, dst)
+    except Exception as e:
+        log.error(f"script: PDF build failed ({type(e).__name__}: {e})")
+        return _script_fail(key, msg_id, "❌ Traduzione fatta ma non riesco a impaginare il PDF. "
+                                         f"Speso: {eur_text(result['cost_usd'])}.", work_dir)
     gaps = len(segs) - done
     gap_note = f"\n⚠️ {gaps} blocchi non tradotti: nel PDF li trovi segnati." if gaps else ""
+    if entry.get("overlap_pages"):
+        gap_note += f"\n⚠️ {_overlap_text(entry['overlap_pages'])}: testo sovrapposto, segnalato nel PDF."
     spent = f"Speso: {eur_text(result['cost_usd'])}."
     link = None
     if gdrive_connected():
