@@ -30,6 +30,7 @@ import urllib.parse
 import zipfile
 import io
 import html
+import html.parser
 import socket
 from datetime import timezone, tzinfo
 from xmlrpc.client import ServerProxy
@@ -635,6 +636,7 @@ def tmdb_search_movies(query, year=None, limit=5):
         out.append({
             "tmdb_id": tmdb_id,
             "title": r.get("title") or r.get("original_title") or "?",
+            "original_title": r.get("original_title"),
             "year": ryear,
             "original_language": r.get("original_language"),
             "overview": (r.get("overview") or "").strip(),
@@ -2533,7 +2535,7 @@ def remux_to_mkv(src_path, dest_path, runner=None):
     return dest_path
 
 
-def install_to_library(src_mkv, title, year, library_dir=None, radarr_scan=True):
+def install_to_library(src_mkv, title, year, library_dir=None, radarr_scan=True, folder_name=None):
     """Move (or rename) `src_mkv` into '<library_dir>/<Title (Year)>/<Title
     (Year)>.mkv'. Triggers a Radarr rescan so the *arr stack picks the file up
     immediately. Returns the final on-disk path. Raises `CercaDownloadError`
@@ -2541,7 +2543,8 @@ def install_to_library(src_mkv, title, year, library_dir=None, radarr_scan=True)
     if not os.path.isfile(src_mkv):
         raise CercaDownloadError(f"source not found: {src_mkv}")
     library_dir = library_dir or CERCA_DOWNLOAD_DIR
-    folder_name = _safe_film_dirname(title, year)
+    # `folder_name` lets the caller reuse the folder Radarr already assigned to the film.
+    folder_name = folder_name or _safe_film_dirname(title, year)
     dest_folder = os.path.join(library_dir, folder_name)
     try:
         os.makedirs(dest_folder, exist_ok=True)
@@ -6308,6 +6311,847 @@ def _render_cerca_download_error(msg_id, film_hash, label, source, raw_error):
     tg_edit_message(msg_id, body, reply_markup={"inline_keyboard": rows})
 
 
+# =============================================================================
+# PASTED LINKS — a link in chat: find the film, then Radarr or a direct download
+# =============================================================================
+#
+# Two routes, chosen by what the link points at:
+#   - a page that only names the film (an X post, a review, an IMDb/Letterboxd
+#     card) or a torrent → TMDb match → the usual /scarica release list;
+#   - a video file (direct URL, Dropbox/Drive share, archive.org item) → the
+#     file is downloaded, remuxed to MKV and installed in the Radarr folder.
+# When the film is unclear or ambiguous HAL asks with buttons before
+# downloading anything.
+
+_LINK_URL_RE = re.compile(r"(?:https?://|magnet:\?)[^\s<>\"']+", re.IGNORECASE)
+_LINK_TRAILING_PUNCT = ".,;:!?)]}>»\"'"
+_LINK_PAGE_MAX_BYTES = 2_000_000
+_LINK_LLM_TEXT_CHARS = 4000
+_LINK_MAX_CANDIDATES = 5
+_LINK_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+_LINK_X_HOSTS = {"x.com", "twitter.com", "mobile.twitter.com", "mobile.x.com", "fxtwitter.com",
+                 "vxtwitter.com", "fixupx.com"}
+_LINK_DIRECT_CONTENT_TYPES = ("video/", "application/x-matroska", "application/octet-stream",
+                              "binary/octet-stream", "application/force-download")
+_TMDB_LINK_RE = re.compile(r"themoviedb\.org/movie/(\d+)", re.IGNORECASE)
+_IMDB_LINK_RE = re.compile(r"imdb\.com/(?:[a-z]{2}/)?title/(tt\d{5,10})", re.IGNORECASE)
+_TITLE_WITH_YEAR_RE = re.compile(r"([^\n|•–—()\"“”«»]{2,80}?)\s*\(((?:19|20)\d{2})\)")
+
+
+def extract_link(text):
+    """Return (url, rest_of_text) for the first link in `text`, or (None, text).
+    Trailing punctuation from the sentence around the link is not part of it."""
+    if not text:
+        return None, ""
+    m = _LINK_URL_RE.search(text)
+    if not m:
+        return None, text.strip()
+    url = m.group(0).rstrip(_LINK_TRAILING_PUNCT)
+    rest = (text[:m.start()] + " " + text[m.start() + len(url):]).strip()
+    rest = re.sub(r"\s{2,}", " ", rest)
+    return url, rest
+
+
+def normalize_download_url(url):
+    """Turn share links of common file hosts into their direct-download form.
+    Dropbox: dl=0 → dl=1. Google Drive: /file/d/<id>/view → usercontent download."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("dropbox.com"):
+        query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+        query["dl"] = "1"
+        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query)))
+    if host in ("drive.google.com", "docs.google.com"):
+        m = re.search(r"/file/d/([\w-]+)", parsed.path)
+        file_id = m.group(1) if m else dict(urllib.parse.parse_qsl(parsed.query)).get("id")
+        if file_id:
+            return ("https://drive.usercontent.google.com/download?"
+                    + urllib.parse.urlencode({"id": file_id, "export": "download", "confirm": "t"}))
+    return url
+
+
+def classify_link(url):
+    """Classify a link by its shape alone (no network): 'torrent', 'archive',
+    'x', 'direct' (path ends in a video extension) or 'page' (to be probed)."""
+    lower = url.lower()
+    if lower.startswith("magnet:"):
+        return "torrent"
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = urllib.parse.unquote(parsed.path or "").lower()
+    if path.endswith(".torrent"):
+        return "torrent"
+    if host == "archive.org" and re.match(r"^/details/[^/]+", path):
+        return "archive"
+    if host in _LINK_X_HOSTS and "/status" in path:
+        return "x"
+    if path.endswith(_CERCA_VIDEO_EXTS):
+        return "direct"
+    return "page"
+
+
+def _filename_from_content_disposition(value):
+    if not value:
+        return None
+    m = re.search(r"filename\*\s*=\s*[^']*''([^;]+)", value, re.IGNORECASE)
+    if m:
+        return urllib.parse.unquote(m.group(1).strip().strip('"'))
+    m = re.search(r'filename\s*=\s*"?([^";]+)"?', value, re.IGNORECASE)
+    return m.group(1).strip() if m else None
+
+
+def _link_request(url):
+    return urllib.request.Request(url, headers={
+        "User-Agent": _LINK_USER_AGENT,
+        "Accept-Language": "it-IT,it;q=0.9,en;q=0.8",
+    })
+
+
+def probe_link(url, opener=None, timeout=20):
+    """Open `url` and look at what comes back without downloading a video.
+    Returns {kind: 'direct'|'page', final_url, filename, size, html}. `html` is
+    the decoded page (capped) for pages, None for files. Raises on network errors."""
+    opener = opener or urllib.request.urlopen
+    with opener(_link_request(url), timeout=timeout) as resp:
+        headers = resp.headers
+        content_type = (headers.get("Content-Type") or "").lower()
+        final_url = resp.geturl() if hasattr(resp, "geturl") else url
+        filename = _filename_from_content_disposition(headers.get("Content-Disposition"))
+        if not filename:
+            filename = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(final_url).path)) or None
+        size_raw = headers.get("Content-Length")
+        size = int(size_raw) if size_raw and str(size_raw).isdigit() else None
+        looks_like_video_name = bool(filename and filename.lower().endswith(_CERCA_VIDEO_EXTS))
+        is_file = content_type.startswith(_LINK_DIRECT_CONTENT_TYPES) and (
+            content_type.startswith(("video/", "application/x-matroska")) or looks_like_video_name)
+        if is_file:
+            return {"kind": "direct", "final_url": final_url, "filename": filename, "size": size, "html": None}
+        raw = resp.read(_LINK_PAGE_MAX_BYTES)
+        charset = "utf-8"
+        m = re.search(r"charset=([\w-]+)", content_type)
+        if m:
+            charset = m.group(1)
+        try:
+            page = raw.decode(charset, errors="replace")
+        except LookupError:
+            page = raw.decode("utf-8", errors="replace")
+        return {"kind": "page", "final_url": final_url, "filename": None, "size": None, "html": page}
+
+
+class _PageTextParser(html.parser.HTMLParser):
+    """Collect what a page says about itself: <title>, meta tags, JSON-LD
+    blocks, link targets and the visible text."""
+
+    _SKIP = {"script", "style", "noscript", "svg", "template"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.meta = {}
+        self.json_ld = []
+        self.hrefs = []
+        self.text_parts = []
+        self._stack = []
+        self._in_json_ld = False
+        self._json_buf = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta":
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            if key and attrs.get("content"):
+                self.meta.setdefault(key, attrs["content"].strip())
+            return
+        if tag == "a" and attrs.get("href"):
+            self.hrefs.append(attrs["href"])
+        if tag == "script" and (attrs.get("type") or "").lower() == "application/ld+json":
+            self._in_json_ld = True
+            self._json_buf = []
+        if tag in ("br", "img", "input", "link", "hr"):
+            return
+        self._stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._in_json_ld:
+            self.json_ld.append("".join(self._json_buf))
+            self._in_json_ld = False
+        while self._stack:
+            if self._stack.pop() == tag:
+                break
+
+    def handle_data(self, data):
+        if self._in_json_ld:
+            self._json_buf.append(data)
+            return
+        if any(t in self._SKIP for t in self._stack):
+            return
+        if self._stack and self._stack[-1] == "title":
+            self.title += data
+            return
+        cleaned = data.strip()
+        if cleaned:
+            self.text_parts.append(cleaned)
+
+
+def parse_page(page_html):
+    """Return {title, meta, json_ld, hrefs, text} for an HTML document."""
+    parser = _PageTextParser()
+    try:
+        parser.feed(page_html or "")
+        parser.close()
+    except Exception as e:
+        log.debug(f"  link: html parse error: {e}")
+    return {
+        "title": re.sub(r"\s+", " ", parser.title).strip(),
+        "meta": parser.meta,
+        "json_ld": parser.json_ld,
+        "hrefs": parser.hrefs,
+        "text": re.sub(r"\s+", " ", " ".join(parser.text_parts)).strip(),
+    }
+
+
+def _movies_from_json_ld(blocks):
+    """Film names + years declared by the page itself (schema.org Movie)."""
+    out = []
+
+    def visit(node):
+        if isinstance(node, list):
+            for item in node:
+                visit(item)
+            return
+        if not isinstance(node, dict):
+            return
+        types = node.get("@type")
+        types = types if isinstance(types, list) else [types]
+        if "Movie" in types and node.get("name"):
+            year = None
+            for key in ("datePublished", "dateCreated", "releasedEvent"):
+                value = node.get(key)
+                if isinstance(value, str) and re.match(r"(19|20)\d{2}", value):
+                    year = int(value[:4])
+                    break
+            out.append({"title": html.unescape(str(node["name"])).strip(), "year": year})
+        for key in ("@graph", "mainEntity", "itemReviewed", "about"):
+            if key in node:
+                visit(node[key])
+
+    for block in blocks:
+        try:
+            visit(json.loads(block))
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
+def find_film_ids(*texts):
+    """TMDb movie ids and IMDb title ids found in URLs/hrefs/text, in order, deduplicated."""
+    tmdb_ids, imdb_ids = [], []
+    for text in texts:
+        for m in _TMDB_LINK_RE.finditer(text or ""):
+            if int(m.group(1)) not in tmdb_ids:
+                tmdb_ids.append(int(m.group(1)))
+        for m in _IMDB_LINK_RE.finditer(text or ""):
+            if m.group(1) not in imdb_ids:
+                imdb_ids.append(m.group(1))
+    return tmdb_ids, imdb_ids
+
+
+def guess_films_from_text(text):
+    """Cheap fallback without the LLM: 'Title (1999)' patterns."""
+    out = []
+    for m in _TITLE_WITH_YEAR_RE.finditer(text or ""):
+        title = m.group(1).strip(" -:,.")
+        title = re.sub(r"^.*?(?:[:—–]\s+)", "", title).strip()
+        if len(title) >= 2 and not title.lower().startswith(("http", "www")):
+            hint = {"title": title, "year": int(m.group(2))}
+            if hint not in out:
+                out.append(hint)
+    return out
+
+
+def ask_llm_for_films(text, opener=None):
+    """Ask the LLM which films `text` is about. Returns [{title, year}] (year may
+    be None); [] when nothing is named, on any error, or without CLAUDE_API_KEY."""
+    if not CLAUDE_API_KEY or not text:
+        return []
+    opener = opener or urllib.request.urlopen
+    prompt = (
+        "The text below comes from a web page or a social post that a person pasted "
+        "because they want to watch a film it talks about. Which feature or short "
+        "film(s) is it about? Use the original or the most common title. Ignore "
+        "films only mentioned in passing (e.g. 'from the director of ...'). "
+        'Answer ONLY with JSON: {"films": [{"title": "...", "year": 1999}]}. '
+        'Use null when the year is unknown and {"films": []} when no film is the subject.\n\n'
+        f"TEXT:\n{text[:_LINK_LLM_TEXT_CHARS]}"
+    )
+    payload = json.dumps({
+        "model": CLAUDE_POLISH_MODEL,
+        "max_tokens": 400,
+        "messages": [{"role": "user", "content": prompt}],
+        "reasoning": {"enabled": False},
+    }).encode("utf-8")
+    req = urllib.request.Request(CLAUDE_API_URL, data=payload, headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {CLAUDE_API_KEY}",
+    })
+    try:
+        with opener(req, timeout=60) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        log.warning(f"  link: LLM film extraction failed: {e}")
+        return []
+    raw = (((result.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not m:
+        return []
+    try:
+        films = json.loads(m.group(0)).get("films") or []
+    except (ValueError, AttributeError):
+        return []
+    out = []
+    for f in films:
+        if not isinstance(f, dict) or not str(f.get("title") or "").strip():
+            continue
+        year = f.get("year")
+        year = int(year) if isinstance(year, (int, str)) and str(year).isdigit() else None
+        out.append({"title": str(f["title"]).strip(), "year": year})
+    usage = result.get("usage") or {}
+    log.info(f"  link: LLM found {len(out)} film(s) in={usage.get('prompt_tokens', 0)} "
+             f"out={usage.get('completion_tokens', 0)}")
+    return out
+
+
+def fetch_x_post_text(url, opener=None):
+    """Text of an X/Twitter post via the public oEmbed endpoint (no login, no JS).
+    Returns '' on failure."""
+    opener = opener or urllib.request.urlopen
+    parsed = urllib.parse.urlparse(url)
+    canonical = urllib.parse.urlunparse(("https", "twitter.com", parsed.path, "", "", ""))
+    api = ("https://publish.twitter.com/oembed?"
+           + urllib.parse.urlencode({"url": canonical, "omit_script": "1", "lang": "it"}))
+    try:
+        with opener(_link_request(api), timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        log.warning(f"  link: X oEmbed failed: {e}")
+        return ""
+    page = parse_page(data.get("html") or "")
+    hrefs = " ".join(page["hrefs"])
+    return f"{page['text']} {hrefs}".strip()
+
+
+def tmdb_movie_by_id(tmdb_id, opener=None):
+    """One candidate dict (same shape as tmdb_search_movies) for a TMDb movie id, or None."""
+    if not TMDB_API_KEY:
+        return None
+    opener = opener or urllib.request.urlopen
+    url = f"{TMDB_API_URL}/movie/{int(tmdb_id)}?{urllib.parse.urlencode({'api_key': TMDB_API_KEY})}"
+    try:
+        with opener(url, timeout=10) as resp:
+            r = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        log.warning(f"  TMDb movie lookup error for {tmdb_id}: {e}")
+        return None
+    return _tmdb_candidate(r)
+
+
+def tmdb_movie_by_imdb_id(imdb_id, opener=None):
+    """One candidate dict for an IMDb title id via TMDb /find, or None (also for series)."""
+    if not TMDB_API_KEY:
+        return None
+    opener = opener or urllib.request.urlopen
+    params = urllib.parse.urlencode({"api_key": TMDB_API_KEY, "external_source": "imdb_id"})
+    url = f"{TMDB_API_URL}/find/{urllib.parse.quote(imdb_id)}?{params}"
+    try:
+        with opener(url, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        log.warning(f"  TMDb find error for {imdb_id}: {e}")
+        return None
+    results = data.get("movie_results") or []
+    return _tmdb_candidate(results[0]) if results else None
+
+
+def _tmdb_candidate(r):
+    if not r or not r.get("id"):
+        return None
+    rel_date = r.get("release_date") or ""
+    poster = r.get("poster_path")
+    return {
+        "tmdb_id": r["id"],
+        "title": r.get("title") or r.get("original_title") or "?",
+        "original_title": r.get("original_title"),
+        "year": int(rel_date[:4]) if rel_date[:4].isdigit() else None,
+        "original_language": r.get("original_language"),
+        "overview": (r.get("overview") or "").strip(),
+        "poster_url": f"https://image.tmdb.org/t/p/w342{poster}" if poster else None,
+    }
+
+
+def _title_matches(hint_title, candidate):
+    wanted = _norm_match(hint_title.lower())
+    names = {candidate.get("title") or "", candidate.get("original_title") or ""}
+    return any(wanted and _norm_match(n.lower()) == wanted for n in names)
+
+
+def match_films_on_tmdb(hints, tmdb_ids=(), imdb_ids=(), search=None):
+    """Turn what we know about the film into TMDb candidates.
+    Returns (candidates, confident). `confident` means exactly one film fits:
+    a single explicit TMDb/IMDb id, or a single title hint whose top TMDb
+    result has the same title and (if known) the same year ±1, with no
+    other result sharing that title and year."""
+    search = search or tmdb_search_movies
+    by_id = []
+    for tmdb_id in list(tmdb_ids)[:_LINK_MAX_CANDIDATES]:
+        c = tmdb_movie_by_id(tmdb_id)
+        if c and all(x["tmdb_id"] != c["tmdb_id"] for x in by_id):
+            by_id.append(c)
+    for imdb_id in list(imdb_ids)[:_LINK_MAX_CANDIDATES]:
+        c = tmdb_movie_by_imdb_id(imdb_id)
+        if c and all(x["tmdb_id"] != c["tmdb_id"] for x in by_id):
+            by_id.append(c)
+    if by_id:
+        return by_id[:_LINK_MAX_CANDIDATES], len(by_id) == 1
+
+    distinct_hints = []
+    for h in hints or []:
+        key = (_norm_match(h["title"].lower()), h.get("year"))
+        if key[0] and key not in [(_norm_match(d["title"].lower()), d.get("year")) for d in distinct_hints]:
+            distinct_hints.append(h)
+    if not distinct_hints:
+        return [], False
+
+    candidates = []
+    confident = False
+    for h in distinct_hints[:3]:
+        results = search(h["title"], year=h.get("year"), limit=_LINK_MAX_CANDIDATES)
+        if not results and h.get("year"):
+            results = search(h["title"], year=None, limit=_LINK_MAX_CANDIDATES)
+        if len(distinct_hints) == 1 and results:
+            def fits(c):
+                year_ok = not h.get("year") or (c.get("year") and abs(c["year"] - h["year"]) <= 1)
+                return _title_matches(h["title"], c) and year_ok
+            fitting = [c for c in results if fits(c)]
+            confident = len(fitting) == 1 and fits(results[0])
+            if confident:
+                return [results[0]], True
+        per_hint = results if len(distinct_hints) == 1 else results[:2]
+        for c in per_hint:
+            if all(x["tmdb_id"] != c["tmdb_id"] for x in candidates):
+                candidates.append(c)
+    return candidates[:_LINK_MAX_CANDIDATES], confident
+
+
+def identify_film_in_page(page, url, extra_text=""):
+    """Collect film hints from a parsed page, strongest evidence first.
+    Returns (hints, tmdb_ids, imdb_ids, source_label)."""
+    tmdb_ids, imdb_ids = find_film_ids(url)
+    if tmdb_ids or imdb_ids:
+        return [], tmdb_ids, imdb_ids, "url"
+    ld_films = _movies_from_json_ld(page.get("json_ld") or [])
+    if len(ld_films) == 1:
+        return ld_films, [], [], "json-ld"
+    meta = page.get("meta") or {}
+    page_tmdb, page_imdb = find_film_ids(" ".join(page.get("hrefs") or []), page.get("text") or "")
+    if len(page_tmdb) + len(page_imdb) == 1:
+        return [], page_tmdb, page_imdb, "page-link"
+    summary = "\n".join(x for x in [
+        page.get("title"), meta.get("og:title"), meta.get("twitter:title"),
+        meta.get("og:description"), meta.get("description"), meta.get("twitter:description"),
+        page.get("text"),
+    ] if x)
+    llm = ask_llm_for_films(summary)
+    if llm:
+        return llm, [], [], "llm"
+    if ld_films:
+        return ld_films, [], [], "json-ld"
+    if page_tmdb or page_imdb:
+        return [], page_tmdb, page_imdb, "page-link"
+    heading = " \n".join(x for x in [meta.get("og:title"), page.get("title")] if x)
+    return guess_films_from_text(heading or summary), [], [], "title"
+
+
+def identify_film_in_filename(filename):
+    """Hints from a release-style file name. Returns ([hint], is_series)."""
+    if not filename:
+        return [], False
+    info = parse_video(filename)
+    if info["type"] == "episode":
+        return [], True
+    name = (info.get("name") or "").strip()
+    if not name or name.lower() in ("download", "file", "video", "movie", "uc"):
+        return [], False
+    return [{"title": name, "year": info.get("year")}], False
+
+
+def _archive_item(identifier, opener=None):
+    """archive.org metadata → {title, year, file_name, size} for the best video file, or None."""
+    opener = opener or urllib.request.urlopen
+    try:
+        with opener(_archive_metadata_url(identifier), timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        log.warning(f"  link: archive.org metadata failed for {identifier}: {e}")
+        return None
+    best = _pick_best_archive_file(data.get("files") or [])
+    if not best:
+        return None
+    meta = data.get("metadata") or {}
+    title = meta.get("title")
+    title = title[0] if isinstance(title, list) else title
+    raw_year = str(meta.get("year") or meta.get("date") or "")
+    year = int(raw_year[:4]) if re.match(r"(19|20)\d{2}", raw_year) else None
+    return {"title": title or identifier, "year": year, "file_name": best["name"], "size": best["size"]}
+
+
+def parse_user_hint(text):
+    """What Valerio typed next to the link: 'Title 1999', 'Title (1999)' or just 'Title'."""
+    text = (text or "").strip()
+    if len(text) < 2:
+        return []
+    parts = text.rsplit(None, 1)
+    if len(parts) == 2 and re.fullmatch(r"\(?((?:19|20)\d{2})\)?", parts[1]):
+        return [{"title": parts[0].strip(), "year": int(parts[1].strip("()"))}]
+    return [{"title": text, "year": None}]
+
+
+def _link_hash(url):
+    return str(abs(hash(("link", url))))[:8]
+
+
+def _edit_or_send(msg_id, text, reply_markup=None):
+    if msg_id:
+        tg_edit_message(msg_id, text, reply_markup=reply_markup)
+    else:
+        tg_send(text, reply_markup=reply_markup)
+
+
+def _film_label(c):
+    return c["title"] + (f" ({c['year']})" if c.get("year") else "")
+
+
+def _candidate_rows(candidates, callback_prefix, key):
+    rows = []
+    for c in candidates:
+        lang = (c.get("original_language") or "?").upper()
+        director = tmdb_get_movie_details(c["tmdb_id"]).get("director")
+        director_part = f" — {director}" if director else ""
+        label = f"🎬 {_film_label(c)}{director_part} — {lang}"[:80]
+        rows.append([{"text": label, "callback_data": f"{callback_prefix}:{key}:{c['tmdb_id']}"}])
+    return rows
+
+
+def handle_pasted_link(text):
+    """Main thread: a chat message containing a link. Queues the slow work and
+    returns True; returns False when there is no link (caller falls back to
+    the library search)."""
+    url, _ = extract_link(text)
+    if not url:
+        return False
+    pos = queue_position()
+    result = tg_send("🔗 Guardo il link e cerco di capire di che film si tratta…"
+                     + (f"\n⏳ Posizione {pos + 1}" if pos > 0 else ""))
+    msg_id = result["result"]["message_id"] if result and result.get("ok") else None
+    download_queue.put({"type": "link", "text": text, "msg_id": msg_id})
+    return True
+
+
+def do_link(text, progress_msg_id=None):
+    """Queue worker: understand the pasted link and route it."""
+    url, extra = extract_link(text)
+    if not url:
+        return
+    if not TMDB_API_KEY:
+        _edit_or_send(progress_msg_id, "❌ Manca TMDB_API_KEY: senza non riesco a riconoscere il film.")
+        return
+    user_hints = parse_user_hint(extra)
+
+    kind = classify_link(url)
+    log.info(f"  link: kind={kind} host={urllib.parse.urlparse(url).hostname} hint={'yes' if extra else 'no'}")
+    try:
+        if kind == "torrent":
+            return _link_route_torrent(url, user_hints, progress_msg_id)
+        if kind == "archive":
+            return _link_route_archive(url, user_hints, progress_msg_id)
+        if kind == "x":
+            post_text = fetch_x_post_text(url)
+            if not post_text and not user_hints:
+                return _link_not_understood(progress_msg_id, url, "Non riesco a leggere il post (forse è privato o cancellato).")
+            page = {"title": "", "meta": {}, "json_ld": [], "hrefs": [], "text": post_text}
+            return _link_route_page(url, page, user_hints, progress_msg_id)
+
+        download_url = normalize_download_url(url)
+        probe = probe_link(download_url)
+        if kind == "direct" or probe["kind"] == "direct":
+            return _link_route_file(url, probe, user_hints, progress_msg_id)
+        return _link_route_page(probe["final_url"], parse_page(probe["html"]), user_hints, progress_msg_id)
+    except Exception as e:
+        log.warning(f"  link: cannot open link: {e}")
+        if user_hints:
+            # The title Valerio typed is enough to go through Radarr.
+            return _link_route_page(url, {}, user_hints, progress_msg_id)
+        code = getattr(e, "code", None)
+        reason = f"Il sito risponde con un errore ({code})." if code else "Non riesco ad aprire il link."
+        _link_not_understood(progress_msg_id, url, reason)
+
+
+def _link_not_understood(msg_id, url, reason):
+    _edit_or_send(
+        msg_id,
+        f"🤔 {reason}\n\n"
+        f"Non so di che film si tratta, quindi non scarico niente.\n"
+        f"👉 Rimandami il link seguito da titolo e anno, ad esempio:\n"
+        f"<code>{html.escape(url[:200])} Il sorpasso 1962</code>\n\n"
+        f"Se invece è un bando o un concorso, usa /segui."
+    )
+
+
+def _link_route_page(url, page, user_hints, msg_id):
+    """The link names a film: TMDb → Radarr release list (or ask which film)."""
+    if user_hints:
+        hints, tmdb_ids, imdb_ids, source = user_hints, [], [], "user"
+    else:
+        hints, tmdb_ids, imdb_ids, source = identify_film_in_page(page, url)
+    candidates, confident = match_films_on_tmdb(hints, tmdb_ids, imdb_ids)
+    log.info(f"  link: page source={source} hints={len(hints)} ids={len(tmdb_ids) + len(imdb_ids)} "
+             f"candidates={len(candidates)} confident={confident}")
+    if not candidates:
+        return _link_not_understood(msg_id, url, "Nel link non trovo un film che riconosco.")
+    _offer_radarr_candidates(candidates, confident, msg_id, intro="🔗 Dal link")
+
+
+def _link_route_torrent(url, user_hints, msg_id):
+    """A torrent is a release name: we use it to find the film, then Radarr picks the release."""
+    name = ""
+    if url.lower().startswith("magnet:"):
+        params = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+        name = params.get("dn", "")
+    else:
+        name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path))
+        name = re.sub(r"\.torrent$", "", name, flags=re.IGNORECASE)
+    hints, is_series = identify_film_in_filename(name + ".mkv") if name else ([], False)
+    if is_series:
+        return _edit_or_send(msg_id, "📺 È una serie TV: per ora dai link scarico solo film.")
+    candidates, confident = match_films_on_tmdb(user_hints or hints)
+    if not candidates:
+        return _link_not_understood(msg_id, url, "Dal torrent non capisco il nome del film.")
+    _offer_radarr_candidates(candidates, confident, msg_id,
+                             intro="🧲 È un torrent: lo faccio cercare a Radarr, che lo scarica e lo rinomina.\n")
+
+
+def _offer_radarr_candidates(candidates, confident, msg_id, intro):
+    film_hash = str(abs(hash(("scarica", tuple(c["tmdb_id"] for c in candidates)))))[:8]
+    requests_state = load_requests()
+    requests_state.setdefault("pending_radarr", {})[f"candidates:{film_hash}"] = {
+        "candidates": candidates,
+        "ts": datetime.now().isoformat(),
+        "lang": None,
+        "lang_source": None,
+    }
+    save_requests(requests_state)
+    if confident:
+        _edit_or_send(msg_id, f"{intro} ho riconosciuto <b>{html.escape(_film_label(candidates[0]))}</b>.\n"
+                              f"🔎 Chiedo a Radarr i rilasci disponibili…")
+        do_scarica_releases(film_hash, candidates[0]["tmdb_id"], progress_msg_id=msg_id)
+        return
+    rows = _candidate_rows(candidates, "radarr_pick", film_hash)
+    rows.append([{"text": "❌ Annulla", "callback_data": f"radarr_cancel:{film_hash}"}])
+    _edit_or_send(msg_id, f"{intro} potrebbe essere uno di questi film. Quale scarico?",
+                  reply_markup={"inline_keyboard": rows})
+
+
+def _link_route_archive(url, user_hints, msg_id):
+    identifier = urllib.parse.unquote(urllib.parse.urlparse(url).path).split("/")[2]
+    item = _archive_item(identifier)
+    if not item:
+        return _link_not_understood(msg_id, url, "Su archive.org non trovo un file video in questa pagina.")
+    file_url = _archive_file_url(identifier, item["file_name"])
+    hints = (user_hints
+             or guess_films_from_text(item["title"])
+             or identify_film_in_filename(item["file_name"])[0]
+             or [{"title": item["title"], "year": item["year"]}])
+    _offer_file_download(url, file_url, item["file_name"], item["size"], hints, msg_id)
+
+
+def _link_route_file(url, probe, user_hints, msg_id):
+    # A share link may answer with a web page; the name in the pasted URL still tells the film.
+    url_name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path))
+    filename = probe.get("filename") if probe.get("kind") == "direct" else None
+    filename = filename or url_name or None
+    hints, is_series = identify_film_in_filename(filename)
+    if is_series and not user_hints:
+        return _edit_or_send(msg_id, "📺 Il file sembra un episodio di una serie: per ora dai link scarico solo film.")
+    _offer_file_download(url, probe["final_url"], filename, probe.get("size"), user_hints or hints, msg_id)
+
+
+def _offer_file_download(page_url, file_url, filename, size, hints, msg_id):
+    candidates, confident = match_films_on_tmdb(hints)
+    if not candidates:
+        return _link_not_understood(
+            msg_id, page_url,
+            f"È un file video (<code>{html.escape(filename or '?')}</code>), "
+            f"ma dal nome non capisco che film è.")
+    key = _link_hash(file_url)
+    requests_state = load_requests()
+    requests_state.setdefault("pending_links", {})[key] = {
+        "file_url": file_url,
+        "filename": filename,
+        "size": size,
+        "candidates": candidates,
+        "ts": datetime.now().isoformat(),
+    }
+    save_requests(requests_state)
+    size_part = f" ({_human_size(size)})" if size else ""
+    if confident:
+        _edit_or_send(msg_id, f"🎞 È un file video{size_part}: <b>{html.escape(_film_label(candidates[0]))}</b>.\n"
+                              f"⬇️ Lo scarico in libreria…")
+        do_link_download(key, candidates[0]["tmdb_id"], msg_id=msg_id)
+        return
+    rows = _candidate_rows(candidates, "link_pick", key)
+    rows.append([{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}])
+    _edit_or_send(msg_id,
+                  f"🎞 È un file video{size_part}: <code>{html.escape(filename or '?')}</code>\n"
+                  f"Non sono sicuro di che film sia. Quale? Lo scarico solo dopo la tua scelta.",
+                  reply_markup={"inline_keyboard": rows})
+
+
+def _radarr_movie_folder(tmdb_id):
+    """Add the film to Radarr (no search) so the file we install is matched and
+    imported. Returns (folder_name, already_has_file); folder_name is None
+    without Radarr, and the install falls back to 'Title (Year)'."""
+    if not RADARR_URL or not RADARR_API_KEY:
+        return None, False
+    try:
+        client = RadarrClient()
+        client.add(tmdb_id)
+        movie = client.find_existing(tmdb_id) or {}
+    except Exception as e:
+        log.warning(f"  link: Radarr add failed (installing anyway): {e}")
+        return None, False
+    path = movie.get("path")
+    return (os.path.basename(path.rstrip("/")) if path else None), bool(movie.get("hasFile"))
+
+
+def do_link_download(key, tmdb_id, msg_id=None):
+    """Queue worker: download a direct video link into the Radarr library folder."""
+    requests_state = load_requests()
+    entry = requests_state.get("pending_links", {}).get(key)
+    if not entry:
+        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
+    film = next((c for c in entry["candidates"] if c["tmdb_id"] == tmdb_id), None)
+    if not film:
+        return _edit_or_send(msg_id, "⚠️ Film non valido. Incollami di nuovo il link.")
+    label = _film_label(film)
+
+    folder, already_in_library = _radarr_movie_folder(tmdb_id)
+    if already_in_library:
+        _drop_pending_link(key)
+        return _edit_or_send(msg_id, f"✅ <b>{html.escape(label)}</b> è già in libreria: non lo riscarico.")
+
+    tmp_dir = tempfile.mkdtemp(prefix="link_", dir=_link_staging_dir())
+    try:
+        ext = os.path.splitext(entry.get("filename") or "")[1].lower()
+        raw_path = os.path.join(tmp_dir, "movie" + (ext if ext in _CERCA_VIDEO_EXTS else ".mp4"))
+        last_edit = [0.0]
+
+        def progress(downloaded, total):
+            if not msg_id or time.time() - last_edit[0] < 5:
+                return
+            last_edit[0] = time.time()
+            body = f"⬇️ Scarico <b>{html.escape(label)}</b>\n"
+            body += (f"{_progress_bar(downloaded, total)}\n{_human_size(downloaded)} / {_human_size(total)}"
+                     if total else _human_size(downloaded))
+            tg_edit_message(msg_id, body)
+
+        _edit_or_send(msg_id, f"⬇️ Scarico <b>{html.escape(label)}</b>…")
+        download_archive_org(entry["file_url"], raw_path, progress_cb=progress,
+                             opener=lambda url, timeout=60: urllib.request.urlopen(_link_request(url), timeout=timeout))
+        if not _looks_like_video(raw_path):
+            raise CercaDownloadError("the link returned a web page, not a video file")
+        mkv_path = raw_path
+        if not raw_path.endswith(".mkv"):
+            _edit_or_send(msg_id, f"🔄 Converto in MKV (senza ricodificare) <b>{html.escape(label)}</b>…")
+            mkv_path = remux_to_mkv(raw_path, os.path.join(tmp_dir, "final.mkv"))
+        final_path = install_to_library(mkv_path, film["title"], film.get("year"), folder_name=folder)
+        _drop_pending_link(key)
+        log.info(f"  link: installed tmdb={tmdb_id}")
+        _edit_or_send(
+            msg_id,
+            f"✅ <b>{html.escape(label)}</b> è in libreria.\n"
+            f"📁 <code>{html.escape(final_path)}</code>\n"
+            f"Lo trovi su Emby. I sottotitoli italiani li cerco al prossimo giro.")
+    except Exception as e:
+        log.warning(f"  link: download failed tmdb={tmdb_id}: {e}")
+        _edit_or_send(
+            msg_id,
+            f"❌ Non sono riuscito a scaricare <b>{html.escape(label)}</b>.\n"
+            f"Dettagli: <code>{html.escape(str(e.__cause__ or e))[:200]}</code>\n"
+            f"👉 Controlla che il link funzioni anche senza login, oppure prova /scarica {html.escape(film['title'])}.")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            # Leave no empty helper folder in the library for Emby/Radarr to list.
+            os.rmdir(os.path.dirname(tmp_dir))
+        except OSError:
+            pass
+
+
+def _link_staging_dir():
+    """Download next to the library (same volume: the final move is a rename,
+    and multi-GB files don't fill the container's /tmp)."""
+    staging = os.path.join(CERCA_DOWNLOAD_DIR, ".hal-incoming")
+    try:
+        os.makedirs(staging, exist_ok=True)
+        return staging
+    except OSError:
+        return None
+
+
+def _looks_like_video(path):
+    """Reject HTML error/login pages saved by mistake (common with share links)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(512).lstrip().lower()
+    except OSError:
+        return False
+    return bool(head) and not head.startswith((b"<!doctype", b"<html", b"<?xml", b"{"))
+
+
+def _drop_pending_link(key):
+    rs = load_requests()
+    rs.get("pending_links", {}).pop(key, None)
+    save_requests(rs)
+
+
+def handle_link_callback(action, rest, cb_id, msg_id):
+    """Buttons of the direct-file flow: link_pick:<key>:<tmdb_id>, link_cancel:<key>."""
+    pieces = rest.split(":")
+    key = pieces[0] if pieces else ""
+    if action == "link_cancel":
+        tg_answer_callback(cb_id, "❌ Annullato")
+        _drop_pending_link(key)
+        if msg_id:
+            tg_edit_message(msg_id, "❌ Ok, non scarico niente.")
+        return
+    try:
+        tmdb_id = int(pieces[1])
+    except (IndexError, ValueError):
+        tg_answer_callback(cb_id, "⚠️ Errore")
+        return
+    if key not in load_requests().get("pending_links", {}):
+        tg_answer_callback(cb_id, "⚠️ Richiesta scaduta")
+        return
+    tg_answer_callback(cb_id, "⬇️ In coda")
+    if msg_id:
+        tg_edit_message(msg_id, "⬇️ Ok, lo scarico…")
+    download_queue.put({"type": "link_download", "key": key, "tmdb_id": tmdb_id, "msg_id": msg_id})
+
+
 def do_retranslate(query, state, progress_msg_id=None):
     """Force re-translation of all .it.srt matching `query`:
     delete the existing .it.srt, then run the standard translate-prep flow
@@ -7384,7 +8228,9 @@ def _cmd_aiuto(arg, state, excludes):
 
     lines.append(
         "\n💡 <b>Suggerimento:</b> scrivi direttamente il nome di un film/serie "
-        "(senza slash) per cercarlo nella libreria."
+        "(senza slash) per cercarlo nella libreria.\n"
+        "🔗 Oppure incolla un link (post, scheda del film o file video): "
+        "capisco che film è e lo porto sul NAS."
     )
     tg_send("\n".join(lines))
 
@@ -7682,6 +8528,10 @@ def process_callbacks(state, excludes):
 
             # /cerca callbacks: result pick, back-to-list, grab confirm, cancel.
             # data format: `cerca_<action>:<film_hash>[:<result_idx>]`.
+            if action in ("link_pick", "link_cancel"):
+                handle_link_callback(action, data.partition(":")[2], cb_id, msg_id)
+                continue
+
             if action in ("cerca_pick", "cerca_back", "cerca_grab", "cerca_cancel"):
                 _, _, rest = data.partition(":")
                 pieces = rest.split(":")
@@ -8150,8 +9000,12 @@ def process_callbacks(state, excludes):
                 # Unknown slash commands trigger a "did you mean?" reply, so we
                 # never silently fall through to free-text search on a typo.
                 dispatch_command(text, state, excludes)
+            elif handle_pasted_link(msg["text"].strip()):
+                # A pasted link means "get me this film"; the original casing is
+                # kept because URL paths are case-sensitive.
+                pass
             elif len(text) >= 3:
-                # Free-text (no slash) is always interpreted as a library search.
+                # Other free text (no slash) is interpreted as a library search.
                 search_and_offer(text.strip(), state)
 
     save_state(state)
@@ -9043,6 +9897,12 @@ def _process_queue_job(job, state):
             excluded_guid=job.get("excluded_guid"),
             progress_msg_id=msg_id,
         )
+    elif job_type == "link":
+        log.info("  Queue: pasted link")
+        do_link(job["text"], progress_msg_id=job.get("msg_id"))
+    elif job_type == "link_download":
+        log.info(f"  Queue: link_download key={job['key']} tmdb_id={job['tmdb_id']}")
+        do_link_download(job["key"], job["tmdb_id"], msg_id=job.get("msg_id"))
     elif job_type == "cleanup":
         msg_id = job.get("msg_id")
         log.info("  Queue: cleanup placeholders")

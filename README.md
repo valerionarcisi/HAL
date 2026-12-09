@@ -126,6 +126,14 @@ Type `@<bot_username> <text>` in **any** Telegram chat (not just HAL's own) to g
 | `/ita <name [year]>` | — | Shortcut for `/scarica ... --lang ITA`. |
 | `/regista <name>` | `/director` | Look up a director on TMDb and browse their full filmography (features and shorts, each sorted by a Bayesian weighted rating — favors well-established, well-rated films over trending-but-thin-data new releases; the ⭐rating(votes) is shown next to each title), with a checkbox picker (+ separate "select all" for films and for shorts) to batch-request whichever titles you want. Features go through Radarr (same as `/scarica`); shorts almost never have torrent indexer releases, so they're routed to `/cerca`'s archive.org + YouTube search instead. |
 
+### Paste a link
+Paste a link in HAL's chat (no command needed) and HAL works out which film it is and gets it onto the NAS:
+
+- **A page that names a film** (an X post, a review, an IMDb / Letterboxd / Wikipedia card) or a **torrent/magnet** → HAL finds the film on TMDb and opens the usual `/scarica` release list from Radarr.
+- **A video file** (direct `.mkv`/`.mp4` link, Dropbox or Google Drive share, an archive.org item) → HAL downloads it, remuxes it to MKV and installs it in the Radarr folder `/media/films/<Title (Year)>/`.
+
+If the film is unclear or several films fit, HAL asks with buttons and downloads nothing until you pick. You can add the title after the link to help it: `https://… Il sorpasso 1962`.
+
 ### Sub management
 | Command | Aliases | Description |
 |---|---|---|

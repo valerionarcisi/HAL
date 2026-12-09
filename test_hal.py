@@ -6940,5 +6940,562 @@ class TestOpenSubtitlesDownloadUserAgent(unittest.TestCase):
         self.assertEqual(headers["User-agent"], hal.OPENSUBTITLES_USER_AGENT)
 
 
+# =============================================================================
+# Pasted links: a link in chat → identify the film → Radarr or direct download
+# =============================================================================
+
+class _FakeResponse:
+    def __init__(self, body=b"", headers=None, url="https://example.com/x"):
+        self._buf = io.BytesIO(body)
+        self.headers = headers or {}
+        self._url = url
+
+    def read(self, n=-1):
+        return self._buf.read() if n is None or n < 0 else self._buf.read(n)
+
+    def geturl(self):
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class TestExtractLink(unittest.TestCase):
+    def test_link_alone(self):
+        self.assertEqual(hal.extract_link("https://x.com/a/status/1"), ("https://x.com/a/status/1", ""))
+
+    def test_trailing_punctuation_is_not_part_of_link(self):
+        url, _ = hal.extract_link("guarda qui: https://example.com/film).")
+        self.assertEqual(url, "https://example.com/film")
+
+    def test_text_around_link_is_returned(self):
+        self.assertEqual(hal.extract_link("https://e.com/f.mkv Il sorpasso 1962"),
+                         ("https://e.com/f.mkv", "Il sorpasso 1962"))
+
+    def test_magnet(self):
+        url, _ = hal.extract_link("magnet:?xt=urn:btih:abc&dn=Film.2001.mkv")
+        self.assertTrue(url.startswith("magnet:?"))
+
+    def test_no_link(self):
+        self.assertEqual(hal.extract_link("blade runner"), (None, "blade runner"))
+
+    def test_empty(self):
+        self.assertEqual(hal.extract_link(""), (None, ""))
+
+
+class TestClassifyLink(unittest.TestCase):
+    def test_magnet(self):
+        self.assertEqual(hal.classify_link("magnet:?xt=urn:btih:abc"), "torrent")
+
+    def test_torrent_file(self):
+        self.assertEqual(hal.classify_link("https://t.org/dl/Film.2001.torrent"), "torrent")
+
+    def test_archive_item(self):
+        self.assertEqual(hal.classify_link("https://archive.org/details/night_of_the_living_dead"), "archive")
+
+    def test_x_post(self):
+        self.assertEqual(hal.classify_link("https://x.com/criterion/status/123"), "x")
+        self.assertEqual(hal.classify_link("https://twitter.com/criterion/status/123"), "x")
+
+    def test_x_profile_is_a_page(self):
+        self.assertEqual(hal.classify_link("https://x.com/criterion"), "page")
+
+    def test_direct_video(self):
+        self.assertEqual(hal.classify_link("https://cdn.example.com/Film%20(1999).MKV?token=1"), "direct")
+
+    def test_generic_page(self):
+        self.assertEqual(hal.classify_link("https://www.imdb.com/title/tt0083658/"), "page")
+
+
+class TestNormalizeDownloadUrl(unittest.TestCase):
+    def test_dropbox_forces_download(self):
+        out = hal.normalize_download_url("https://www.dropbox.com/s/abc/film.mkv?dl=0")
+        self.assertIn("dl=1", out)
+        self.assertNotIn("dl=0", out)
+
+    def test_google_drive_view_link(self):
+        out = hal.normalize_download_url("https://drive.google.com/file/d/AbC_123/view?usp=sharing")
+        self.assertTrue(out.startswith("https://drive.usercontent.google.com/download?"))
+        self.assertIn("id=AbC_123", out)
+
+    def test_other_links_unchanged(self):
+        url = "https://example.com/film.mp4"
+        self.assertEqual(hal.normalize_download_url(url), url)
+
+
+class TestParseUserHint(unittest.TestCase):
+    def test_title_and_year(self):
+        self.assertEqual(hal.parse_user_hint("Il sorpasso 1962"), [{"title": "Il sorpasso", "year": 1962}])
+
+    def test_year_in_parens(self):
+        self.assertEqual(hal.parse_user_hint("Il sorpasso (1962)"), [{"title": "Il sorpasso", "year": 1962}])
+
+    def test_title_only(self):
+        self.assertEqual(hal.parse_user_hint("Il sorpasso"), [{"title": "Il sorpasso", "year": None}])
+
+    def test_number_title_is_not_a_year(self):
+        self.assertEqual(hal.parse_user_hint("1917"), [{"title": "1917", "year": None}])
+
+    def test_empty(self):
+        self.assertEqual(hal.parse_user_hint(""), [])
+        self.assertEqual(hal.parse_user_hint(" a "), [])
+
+
+class TestParsePageAndHints(unittest.TestCase):
+    PAGE = """<html><head><title>Blade Runner (1982) - IMDb</title>
+    <meta property="og:title" content="Blade Runner (1982)">
+    <script type="application/ld+json">{"@type":"Movie","name":"Blade Runner","datePublished":"1982-06-25"}</script>
+    <script>var junk = "Not A Film (2001)";</script>
+    </head><body><p>A blade runner must pursue replicants.</p>
+    <a href="https://www.imdb.com/title/tt0083658/">IMDb</a></body></html>"""
+
+    def test_parse_page(self):
+        page = hal.parse_page(self.PAGE)
+        self.assertEqual(page["title"], "Blade Runner (1982) - IMDb")
+        self.assertEqual(page["meta"]["og:title"], "Blade Runner (1982)")
+        self.assertIn("pursue replicants", page["text"])
+        self.assertNotIn("junk", page["text"])
+
+    def test_json_ld_movie(self):
+        page = hal.parse_page(self.PAGE)
+        self.assertEqual(hal._movies_from_json_ld(page["json_ld"]), [{"title": "Blade Runner", "year": 1982}])
+
+    def test_json_ld_graph_and_bad_json(self):
+        blocks = ['{"@graph":[{"@type":"WebPage"},{"@type":["Movie"],"name":"Heat"}]}', "{not json"]
+        self.assertEqual(hal._movies_from_json_ld(blocks), [{"title": "Heat", "year": None}])
+
+    def test_find_film_ids(self):
+        tmdb, imdb = hal.find_film_ids("https://www.themoviedb.org/movie/78-blade-runner",
+                                       "see https://m.imdb.com/title/tt0083658/ and imdb.com/it/title/tt0083658")
+        self.assertEqual(tmdb, [78])
+        self.assertEqual(imdb, ["tt0083658"])
+
+    def test_guess_from_title_with_year(self):
+        self.assertEqual(hal.guess_films_from_text("Recensione: Perfect Days (2023) | Blog"),
+                         [{"title": "Perfect Days", "year": 2023}])
+
+    def test_guess_nothing(self):
+        self.assertEqual(hal.guess_films_from_text("nessun film qui"), [])
+
+    def test_identify_prefers_id_in_url(self):
+        hints, tmdb, imdb, source = hal.identify_film_in_page(
+            hal.parse_page(self.PAGE), "https://www.imdb.com/title/tt0083658/")
+        self.assertEqual((imdb, source), (["tt0083658"], "url"))
+
+    def test_identify_uses_json_ld_before_llm(self):
+        with patch.object(hal, "ask_llm_for_films", side_effect=AssertionError("LLM not needed")):
+            hints, _, _, source = hal.identify_film_in_page(hal.parse_page(self.PAGE), "https://e.com/r")
+        self.assertEqual((hints, source), ([{"title": "Blade Runner", "year": 1982}], "json-ld"))
+
+    def test_identify_asks_llm_for_plain_text(self):
+        page = {"title": "", "meta": {}, "json_ld": [], "hrefs": [], "text": "Stasera rivedo il film di Kaurismäki"}
+        with patch.object(hal, "ask_llm_for_films", return_value=[{"title": "Fallen Leaves", "year": 2023}]):
+            hints, _, _, source = hal.identify_film_in_page(page, "https://x.com/a/status/1")
+        self.assertEqual((hints, source), ([{"title": "Fallen Leaves", "year": 2023}], "llm"))
+
+    def test_identify_falls_back_to_title_pattern(self):
+        page = {"title": "Perfect Days (2023) recensione", "meta": {}, "json_ld": [], "hrefs": [], "text": ""}
+        with patch.object(hal, "ask_llm_for_films", return_value=[]):
+            hints, _, _, source = hal.identify_film_in_page(page, "https://blog.example/p")
+        self.assertEqual((hints, source), ([{"title": "Perfect Days", "year": 2023}], "title"))
+
+
+class TestIdentifyFilmInFilename(unittest.TestCase):
+    def test_release_name(self):
+        self.assertEqual(hal.identify_film_in_filename("Il.Sorpasso.1962.1080p.BluRay.x264.mkv"),
+                         ([{"title": "Il Sorpasso", "year": 1962}], False))
+
+    def test_episode(self):
+        self.assertEqual(hal.identify_film_in_filename("Show.S01E02.mkv"), ([], True))
+
+    def test_meaningless_name(self):
+        self.assertEqual(hal.identify_film_in_filename("download.mp4"), ([], False))
+
+    def test_none(self):
+        self.assertEqual(hal.identify_film_in_filename(None), ([], False))
+
+
+class TestProbeLink(unittest.TestCase):
+    def _opener(self, resp):
+        return lambda req, timeout=20: resp
+
+    def test_video_content_type_is_direct(self):
+        resp = _FakeResponse(b"\x1a\x45", {"Content-Type": "video/mp4", "Content-Length": "1000"},
+                             url="https://cdn.e.com/get/Heat.1995.mp4")
+        out = hal.probe_link("https://cdn.e.com/get", opener=self._opener(resp))
+        self.assertEqual((out["kind"], out["filename"], out["size"]), ("direct", "Heat.1995.mp4", 1000))
+
+    def test_octet_stream_with_video_disposition_is_direct(self):
+        resp = _FakeResponse(b"", {"Content-Type": "application/octet-stream",
+                                   "Content-Disposition": 'attachment; filename="Heat (1995).mkv"'})
+        out = hal.probe_link("https://e.com/d?id=1", opener=self._opener(resp))
+        self.assertEqual((out["kind"], out["filename"]), ("direct", "Heat (1995).mkv"))
+
+    def test_octet_stream_without_video_name_is_page(self):
+        resp = _FakeResponse(b"zip", {"Content-Type": "application/octet-stream",
+                                      "Content-Disposition": "attachment; filename=archive.zip"})
+        self.assertEqual(hal.probe_link("https://e.com/a", opener=self._opener(resp))["kind"], "page")
+
+    def test_html_page(self):
+        resp = _FakeResponse("<title>Caffè</title>".encode("latin-1"),
+                             {"Content-Type": "text/html; charset=latin-1"})
+        out = hal.probe_link("https://e.com/p", opener=self._opener(resp))
+        self.assertEqual(out["kind"], "page")
+        self.assertIn("Caffè", out["html"])
+
+    def test_rfc5987_filename(self):
+        self.assertEqual(hal._filename_from_content_disposition("attachment; filename*=UTF-8''La%20vita%20%C3%A8.mkv"),
+                         "La vita è.mkv")
+
+
+class TestAskLlmForFilms(unittest.TestCase):
+    def setUp(self):
+        self._key = hal.CLAUDE_API_KEY
+        hal.CLAUDE_API_KEY = "test"
+
+    def tearDown(self):
+        hal.CLAUDE_API_KEY = self._key
+
+    def _reply(self, content):
+        body = json.dumps({"choices": [{"message": {"content": content}}], "usage": {}}).encode()
+        return lambda req, timeout=60: _FakeResponse(body)
+
+    def test_parses_films(self):
+        out = hal.ask_llm_for_films("text", opener=self._reply('```json\n{"films":[{"title":"Heat","year":1995},{"title":"X","year":null}]}\n```'))
+        self.assertEqual(out, [{"title": "Heat", "year": 1995}, {"title": "X", "year": None}])
+
+    def test_no_films(self):
+        self.assertEqual(hal.ask_llm_for_films("text", opener=self._reply('{"films": []}')), [])
+
+    def test_garbage(self):
+        self.assertEqual(hal.ask_llm_for_films("text", opener=self._reply("I think it's Heat")), [])
+
+    def test_network_error(self):
+        def boom(req, timeout=60):
+            raise urllib.error.URLError("down")
+        self.assertEqual(hal.ask_llm_for_films("text", opener=boom), [])
+
+    def test_no_key(self):
+        hal.CLAUDE_API_KEY = ""
+        self.assertEqual(hal.ask_llm_for_films("text", opener=self._reply('{"films":[{"title":"Heat"}]}')), [])
+
+
+def _cand(tmdb_id, title, year, original_title=None):
+    return {"tmdb_id": tmdb_id, "title": title, "original_title": original_title or title, "year": year,
+            "original_language": "en", "overview": "", "poster_url": None}
+
+
+class TestMatchFilmsOnTmdb(unittest.TestCase):
+    def test_single_exact_match_is_confident(self):
+        search = lambda q, year=None, limit=5: [_cand(1, "Heat", 1995), _cand(2, "Heat Wave", 1990)]
+        self.assertEqual(hal.match_films_on_tmdb([{"title": "Heat", "year": 1995}], search=search),
+                         ([_cand(1, "Heat", 1995)], True))
+
+    def test_original_title_counts(self):
+        search = lambda q, year=None, limit=5: [_cand(3, "The Overtaking", 1962, original_title="Il sorpasso")]
+        cands, confident = hal.match_films_on_tmdb([{"title": "Il Sorpasso", "year": 1962}], search=search)
+        self.assertTrue(confident)
+
+    def test_same_title_without_year_asks(self):
+        search = lambda q, year=None, limit=5: [_cand(1, "Tony", 2026), _cand(2, "Tony", 2010)]
+        cands, confident = hal.match_films_on_tmdb([{"title": "Tony", "year": None}], search=search)
+        self.assertFalse(confident)
+        self.assertEqual([c["tmdb_id"] for c in cands], [1, 2])
+
+    def test_different_title_asks(self):
+        search = lambda q, year=None, limit=5: [_cand(5, "Heat 2", 2026)]
+        self.assertEqual(hal.match_films_on_tmdb([{"title": "Heat", "year": None}], search=search)[1], False)
+
+    def test_year_far_off_asks(self):
+        search = lambda q, year=None, limit=5: [_cand(1, "Heat", 1995)] if year is None else []
+        cands, confident = hal.match_films_on_tmdb([{"title": "Heat", "year": 1972}], search=search)
+        self.assertEqual((len(cands), confident), (1, False))
+
+    def test_several_hints_ask(self):
+        search = lambda q, year=None, limit=5: [_cand(hash(q) % 1000, q, year)]
+        cands, confident = hal.match_films_on_tmdb(
+            [{"title": "Heat", "year": 1995}, {"title": "Ronin", "year": 1998}], search=search)
+        self.assertEqual((len(cands), confident), (2, False))
+
+    def test_explicit_id(self):
+        with patch.object(hal, "tmdb_movie_by_imdb_id", return_value=_cand(78, "Blade Runner", 1982)):
+            self.assertEqual(hal.match_films_on_tmdb([], imdb_ids=["tt0083658"]),
+                             ([_cand(78, "Blade Runner", 1982)], True))
+
+    def test_nothing(self):
+        self.assertEqual(hal.match_films_on_tmdb([], search=lambda *a, **k: []), ([], False))
+
+
+class _LinkFlowFixture(unittest.TestCase):
+    def setUp(self):
+        self._orig = {k: getattr(hal, k) for k in [
+            "TMDB_API_KEY", "RADARR_URL", "RADARR_API_KEY", "CERCA_DOWNLOAD_DIR",
+            "tg_send", "tg_edit_message", "tg_answer_callback", "load_requests", "save_requests",
+            "tmdb_search_movies", "tmdb_get_movie_details", "do_scarica_releases", "probe_link",
+            "fetch_x_post_text", "ask_llm_for_films", "remux_to_mkv"]}
+        hal.TMDB_API_KEY = "key"
+        hal.RADARR_URL = ""
+        hal.RADARR_API_KEY = ""
+        self.tmp = tempfile.mkdtemp()
+        hal.CERCA_DOWNLOAD_DIR = os.path.join(self.tmp, "films")
+        self.sent, self.edited, self.releases = [], [], []
+        self.requests = {}
+        hal.tg_send = lambda t, **k: (self.sent.append((t, k)), {"ok": True, "result": {"message_id": 7}})[1]
+        hal.tg_edit_message = lambda mid, t, **k: self.edited.append((mid, t, k))
+        hal.tg_answer_callback = lambda cb, text="": None
+        hal.load_requests = lambda: json.loads(json.dumps(self.requests))
+        hal.save_requests = lambda r: self.requests.update(json.loads(json.dumps(r))) or self.requests.update({})
+        hal.tmdb_get_movie_details = lambda tmdb_id: {"runtime_min": 100, "director": "Someone"}
+        hal.do_scarica_releases = lambda film_hash, tmdb_id, progress_msg_id=None, cerca_fallback=None: \
+            self.releases.append((film_hash, tmdb_id))
+        hal.ask_llm_for_films = lambda text, opener=None: []
+        while not hal.download_queue.empty():
+            hal.download_queue.get_nowait()
+
+    def tearDown(self):
+        for k, v in self._orig.items():
+            setattr(hal, k, v)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        while not hal.download_queue.empty():
+            hal.download_queue.get_nowait()
+
+    def last_text(self):
+        return (self.edited[-1][1] if self.edited else self.sent[-1][0])
+
+
+class TestDoLinkRouting(_LinkFlowFixture):
+    def test_page_with_one_film_goes_to_radarr_release_list(self):
+        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
+                                      "html": "<title>Heat (1995) recensione</title>"}
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        hal.do_link("https://blog.example/heat", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 949)
+        film_hash = self.releases[0][0]
+        self.assertIn(f"candidates:{film_hash}", self.requests["pending_radarr"])
+
+    def test_ambiguous_page_asks_with_buttons_and_downloads_nothing(self):
+        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
+                                      "html": "<title>Tony (2010)</title>"}
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(1, "Tony", 2010), _cand(2, "Tony", 2009)]
+        hal.do_link("https://blog.example/tony", progress_msg_id=7)
+        self.assertEqual(self.releases, [])
+        markup = self.edited[-1][2]["reply_markup"]["inline_keyboard"]
+        self.assertTrue(markup[0][0]["callback_data"].startswith("radarr_pick:"))
+        self.assertEqual(markup[-1][0]["text"], "❌ Annulla")
+
+    def test_unknown_page_explains_how_to_help(self):
+        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
+                                      "html": "<title>Bando corti 2027</title>"}
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: []
+        hal.do_link("https://regione.example/bando", progress_msg_id=7)
+        self.assertEqual(self.releases, [])
+        self.assertIn("non scarico niente", self.last_text())
+        self.assertIn("/segui", self.last_text())
+
+    def test_text_next_to_link_wins(self):
+        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
+                                      "html": "<title>Altro film (1999)</title>"}
+        seen = []
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: (seen.append((q, year)), [_cand(3, "Il sorpasso", 1962)])[1]
+        hal.do_link("https://blog.example/x Il sorpasso 1962", progress_msg_id=7)
+        self.assertEqual(seen[0], ("Il sorpasso", 1962))
+        self.assertEqual(self.releases[0][1], 3)
+
+    def test_x_post_is_read_via_oembed(self):
+        hal.fetch_x_post_text = lambda url: "Finalmente in sala il nuovo Wenders, Perfect Days"
+        hal.ask_llm_for_films = lambda text, opener=None: (
+            [{"title": "Perfect Days", "year": 2023}] if "Wenders" in text else [])
+        hal.probe_link = lambda url: self.fail("x.com pages need JS, use oEmbed")
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(976893, "Perfect Days", 2023)]
+        hal.do_link("https://x.com/someone/status/123", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 976893)
+
+    def test_unreadable_x_post(self):
+        hal.fetch_x_post_text = lambda url: ""
+        hal.do_link("https://x.com/someone/status/123", progress_msg_id=7)
+        self.assertIn("post", self.last_text())
+        self.assertEqual(self.releases, [])
+
+    def test_magnet_goes_to_radarr(self):
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        hal.do_link("magnet:?xt=urn:btih:abc&dn=Heat.1995.1080p.BluRay.x264", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 949)
+
+    def test_direct_file_with_unclear_name_asks_before_downloading(self):
+        hal.probe_link = lambda url: {"kind": "direct", "final_url": url, "filename": "Tony.mkv",
+                                      "size": 10, "html": None}
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(1, "Tony", 2010), _cand(2, "Tony", 2009)]
+        with patch.object(hal, "do_link_download", side_effect=AssertionError("must ask first")):
+            hal.do_link("https://cdn.example/Tony.mkv", progress_msg_id=7)
+        markup = self.edited[-1][2]["reply_markup"]["inline_keyboard"]
+        self.assertTrue(markup[0][0]["callback_data"].startswith("link_pick:"))
+        self.assertEqual(len(self.requests["pending_links"]), 1)
+
+    def test_direct_file_with_clear_name_downloads(self):
+        hal.probe_link = lambda url: {"kind": "direct", "final_url": url, "filename": "Heat.1995.mkv",
+                                      "size": 10, "html": None}
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        calls = []
+        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
+            hal.do_link("https://cdn.example/Heat.1995.mkv", progress_msg_id=7)
+        self.assertEqual(calls, [949])
+
+    def test_direct_url_answering_with_page_uses_name_in_url(self):
+        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
+                                      "html": "<html>Dropbox</html>"}
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        calls = []
+        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
+            hal.do_link("https://www.dropbox.com/s/abc/Heat.1995.mkv?dl=0", progress_msg_id=7)
+        self.assertEqual(calls, [949])
+
+    def test_archive_item_title_with_year(self):
+        item = {"title": "A Trip To The Moon (1902)", "year": 2025,
+                "file_name": "A Trip To The Moon (1902).mp4", "size": 5}
+        seen = []
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: (seen.append((q, year)), [_cand(775, "A Trip to the Moon", 1902)])[1]
+        with patch.object(hal, "_archive_item", return_value=item), \
+             patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: seen.append(tmdb_id)):
+            hal.do_link("https://archive.org/details/a-trip-to-the-moon", progress_msg_id=7)
+        self.assertEqual(seen, [("A Trip To The Moon", 1902), 775])
+
+    def test_episode_file_is_refused(self):
+        hal.probe_link = lambda url: {"kind": "direct", "final_url": url, "filename": "Show.S01E01.mkv",
+                                      "size": 10, "html": None}
+        hal.do_link("https://cdn.example/Show.S01E01.mkv", progress_msg_id=7)
+        self.assertIn("serie", self.last_text())
+
+    def test_site_down_but_title_given_still_works(self):
+        def boom(url):
+            raise urllib.error.URLError("dns")
+        hal.probe_link = boom
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(3, "Il sorpasso", 1962)]
+        hal.do_link("https://down.example/p Il sorpasso 1962", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 3)
+
+    def test_network_error_is_reported(self):
+        def boom(url):
+            raise urllib.error.URLError("dns")
+        hal.probe_link = boom
+        hal.do_link("https://down.example/p", progress_msg_id=7)
+        self.assertIn("Non riesco ad aprire il link", self.last_text())
+
+
+class TestDoLinkDownload(_LinkFlowFixture):
+    def _pending(self, filename="Heat.1995.mp4"):
+        self.requests["pending_links"] = {"k1": {"file_url": "https://cdn.example/f", "filename": filename,
+                                                 "size": 4, "candidates": [_cand(949, "Heat", 1995)]}}
+
+    def _serve(self, body):
+        return patch.object(hal.urllib.request, "urlopen",
+                            side_effect=lambda req, timeout=60: _FakeResponse(body, {"Content-Length": str(len(body))}))
+
+    def test_downloads_remuxes_and_installs(self):
+        self._pending()
+
+        def fake_remux(src, dest, runner=None):
+            shutil.move(src, dest)
+            return dest
+        hal.remux_to_mkv = fake_remux
+        with self._serve(b"\x00\x00\x00\x18ftypmp42"):
+            hal.do_link_download("k1", 949, msg_id=7)
+        final = os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)", "Heat (1995).mkv")
+        self.assertTrue(os.path.isfile(final))
+        self.assertIn("è in libreria", self.last_text())
+        self.assertNotIn("k1", self.requests["pending_links"])
+        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, ".hal-incoming")))
+
+    def test_html_instead_of_video_is_rejected(self):
+        self._pending("Heat.1995.mkv")
+        with self._serve(b"<!DOCTYPE html><html>login</html>"):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)")))
+        self.assertIn("Non sono riuscito", self.last_text())
+
+    def test_uses_radarr_folder_and_skips_films_already_there(self):
+        self._pending("Heat.1995.mkv")
+        with patch.object(hal, "_radarr_movie_folder", return_value=("Heat (1995)", True)), \
+             patch.object(hal, "download_archive_org", side_effect=AssertionError("no download")):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertIn("già in libreria", self.last_text())
+
+    def test_installs_into_radarr_folder_name(self):
+        self._pending("Heat.1995.mkv")
+        with patch.object(hal, "_radarr_movie_folder", return_value=("Heat Radarr Name (1995)", False)), \
+             patch.object(hal, "install_to_library", wraps=lambda *a, **k: "/x") as inst, \
+             self._serve(b"\x1aE\xdf\xa3matroska"):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertEqual(inst.call_args.kwargs["folder_name"], "Heat Radarr Name (1995)")
+
+    def test_expired_request(self):
+        hal.do_link_download("missing", 949, msg_id=7)
+        self.assertIn("scaduta", self.last_text())
+
+
+class TestRadarrMovieFolder(unittest.TestCase):
+    def test_without_radarr(self):
+        with patch.object(hal, "RADARR_URL", ""), patch.object(hal, "RADARR_API_KEY", ""):
+            self.assertEqual(hal._radarr_movie_folder(1), (None, False))
+
+    def test_adds_and_returns_folder(self):
+        with patch.object(hal, "RADARR_URL", "http://r"), patch.object(hal, "RADARR_API_KEY", "k"), \
+             patch.object(hal.RadarrClient, "add", return_value=5) as add, \
+             patch.object(hal.RadarrClient, "find_existing",
+                          return_value={"id": 5, "path": "/media/films/Heat (1995)", "hasFile": False}):
+            self.assertEqual(hal._radarr_movie_folder(949), ("Heat (1995)", False))
+        add.assert_called_once_with(949)
+
+    def test_radarr_down_does_not_block(self):
+        with patch.object(hal, "RADARR_URL", "http://r"), patch.object(hal, "RADARR_API_KEY", "k"), \
+             patch.object(hal.RadarrClient, "add", side_effect=urllib.error.URLError("down")):
+            self.assertEqual(hal._radarr_movie_folder(949), (None, False))
+
+
+class TestPastedLinkEntryPoints(_LinkFlowFixture):
+    def test_link_is_queued(self):
+        self.assertTrue(hal.handle_pasted_link("https://x.com/a/status/1"))
+        job = hal.download_queue.get_nowait()
+        self.assertEqual((job["type"], job["msg_id"]), ("link", 7))
+
+    def test_plain_text_is_not_a_link(self):
+        self.assertFalse(hal.handle_pasted_link("blade runner"))
+        self.assertTrue(hal.download_queue.empty())
+
+    def test_free_text_link_keeps_case_and_skips_library_search(self):
+        update = {"update_id": 1, "message": {"text": "https://e.com/AbC/Film.MKV",
+                                              "chat": {"id": int(hal.TELEGRAM_CHAT_ID)}}}
+        with patch.object(hal, "tg_get_updates", return_value=[update]), \
+             patch.object(hal, "save_state"), \
+             patch.object(hal, "search_and_offer", side_effect=AssertionError("no library search")):
+            hal.process_callbacks({"last_offset": 0}, set())
+        self.assertEqual(hal.download_queue.get_nowait()["text"], "https://e.com/AbC/Film.MKV")
+
+    def test_pick_button_queues_download(self):
+        self.requests["pending_links"] = {"k1": {"candidates": [_cand(949, "Heat", 1995)]}}
+        hal.handle_link_callback("link_pick", "k1:949", "cb", 7)
+        job = hal.download_queue.get_nowait()
+        self.assertEqual((job["type"], job["key"], job["tmdb_id"]), ("link_download", "k1", 949))
+
+    def test_cancel_button_drops_request(self):
+        self.requests["pending_links"] = {"k1": {"candidates": []}}
+        hal.handle_link_callback("link_cancel", "k1", "cb", 7)
+        self.assertNotIn("k1", self.requests["pending_links"])
+        self.assertTrue(hal.download_queue.empty())
+
+    def test_expired_pick(self):
+        hal.handle_link_callback("link_pick", "gone:1", "cb", 7)
+        self.assertTrue(hal.download_queue.empty())
+
+    def test_queue_dispatches_link_jobs(self):
+        with patch.object(hal, "do_link") as dl, patch.object(hal, "do_link_download") as dd:
+            hal._process_queue_job({"type": "link", "text": "https://e.com", "msg_id": 3}, {})
+            hal._process_queue_job({"type": "link_download", "key": "k", "tmdb_id": 9, "msg_id": 3}, {})
+        dl.assert_called_once_with("https://e.com", progress_msg_id=3)
+        dd.assert_called_once_with("k", 9, msg_id=3)
+
+
 if __name__ == "__main__":
     unittest.main()
