@@ -7712,6 +7712,21 @@ class TestDriveResolver(unittest.TestCase):
             hal.resolve_drive_download("VID1", prober=prober)
         self.assertEqual(ctx.exception.code, "private")
 
+    def test_quota_from_body_text(self):
+        prober = lambda url, read_page=True: {"kind": "page", "final_url": url, "html":
+            "<title>Google Drive</title><p>Too many users have viewed or downloaded this file recently.</p>"}
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.resolve_drive_download("VID1", prober=prober)
+        self.assertEqual(ctx.exception.code, "quota")
+
+    def test_other_html_is_not_quota(self):
+        # The virus-scan warning page (or any unexpected page) must never read as a quota block.
+        for page in (self.CONFIRM.replace("uuid", "x"), "<title>Google Drive - Virus scan warning</title>", ""):
+            prober = lambda url, read_page=True, page=page: {"kind": "page", "final_url": url, "html": page}
+            with self.assertRaises(hal.ResolverError) as ctx:
+                hal.resolve_drive_download("VID1", prober=prober)
+            self.assertEqual(ctx.exception.code, "refused")
+
 
 class TestOtherResolvers(unittest.TestCase):
     def test_dropbox_forces_download(self):

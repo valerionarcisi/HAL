@@ -7305,9 +7305,12 @@ def drive_file_id(url):
 
 
 def _is_drive_quota_page(text):
-    """Drive's 'Quota exceeded' page: too many downloads of this file today."""
-    title = re.search(r"<title>([^<]*)</title>", text or "", re.IGNORECASE)
-    return bool(title and re.search(r"quota", title.group(1), re.IGNORECASE))
+    """Drive's 'Quota exceeded' page: too many downloads of this file today.
+    Only its own wording counts: any other page is not a quota block."""
+    text = text or ""
+    title = re.search(r"<title>([^<]*)</title>", text, re.IGNORECASE)
+    return bool(title and re.search(r"quota", title.group(1), re.IGNORECASE)) or bool(
+        re.search(r"too many users have (viewed|downloaded)|quota (exceeded|superata)", text, re.IGNORECASE))
 
 
 def _subtitle_lang(name, content_path=None):
@@ -7367,7 +7370,13 @@ def resolve_drive_download(file_id, prober=None):
         page = probe.get("html") or ""
     if _is_drive_quota_page(page):
         raise ResolverError("quota", "Google Drive")
-    raise ResolverError("private", "Google Drive")
+    if _host_of(probe.get("final_url") or "") == "accounts.google.com" or re.search(
+            r"<title>[^<]*(sign in|accedi|access denied|accesso negato)", page, re.IGNORECASE):
+        raise ResolverError("private", "Google Drive")
+    title = re.search(r"<title>([^<]{0,120})", page, re.IGNORECASE)
+    log.warning(f"  link: unexpected Drive page title={title.group(1).strip() if title else '-'!r} "
+                f"form={'yes' if form else 'no'} type={probe.get('content_type') or '-'}")
+    raise ResolverError("refused", "Google Drive")
 
 
 def _drive_file(file_id, name=None, subtitles=None):
