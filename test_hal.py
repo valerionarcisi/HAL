@@ -8699,40 +8699,85 @@ class TestBilingualPdf(unittest.TestCase):
         self.els = hal.parse_screenplay(_SCRIPT_TEXT)
         self.segs = hal.screenplay_segments(self.els)
 
+    def build(self, els=None, trans=None, src="it", dst="en", title="ARRIVAL"):
+        return hal.build_bilingual_pdf(self.els if els is None else els, trans or {}, title, src, dst)
+
     def test_valid_pdf_with_source_then_translation(self):
         trans = {s[0]: f"EN {s[3]}" for s in self.segs}
-        pdf = hal.build_bilingual_pdf(self.els, trans, "ARRIVAL", "Italiano → inglese")
+        pdf = self.build(trans=trans)
         self.assertTrue(pdf.startswith(b"%PDF-1.4"))
         body = b"".join(_pdf_objects(pdf))
-        src = body.index(b"(Buona fortuna.)")
-        self.assertLess(src, body.index(b"(EN Buona fortuna.)"))
-        self.assertIn(b"/FI 10 Tf 0.30 0.38 0.55 rg", body)
-        self.assertIn(b"/Count", pdf)
+        self.assertLess(body.index(b"(Buona fortuna.)"), body.index(b"(EN Buona fortuna.)"))
+        self.assertIn(b"/FI 12 Tf 0.478 0.416 0.333 rg", body)
+        self.assertIn(b"/BaseFont /Courier ", pdf)
 
     def test_phone_sized_pages(self):
-        pdf = hal.build_bilingual_pdf(self.els, {}, "T", "S")
-        self.assertIn(b"/MediaBox [0 0 324 576]", pdf)
+        self.assertIn(b"/MediaBox [0 0 360 640]", self.build())
+
+    def test_running_header(self):
+        body = b"".join(_pdf_objects(self.build(src="en", dst="it")))
+        self.assertIn(b"(ARRIVAL \xb7 EN ) Tj".replace(b"\\xb7", b"\xb7"), body)
+        self.assertIn(b"(\\256) Tj", body)
+        self.assertIn(b"( IT) Tj", body)
+        self.assertIn(b"(1) Tj", body)
+
+    def x_of(self, body, text):
+        m = re.search(rb"([\d.]+) [\d.]+ Td \(" + re.escape(text) + rb"\) Tj", body)
+        return float(m.group(1))
+
+    def test_cue_centred_once_and_lines_indented(self):
+        trans = {s[0]: f"EN {s[3]}"[:30] for s in self.segs}
+        body = b"".join(_pdf_objects(self.build(trans=trans)))
+        self.assertEqual(body.count(b"(IAN) Tj"), 1)
+        centre = hal.PDF_MARGIN + (hal.PDF_COLS - 3) // 2 * hal.PDF_CHAR_W
+        self.assertAlmostEqual(self.x_of(body, b"IAN"), centre, places=0)
+        indent = hal.PDF_MARGIN + hal.PDF_DIALOGUE_INDENT * hal.PDF_CHAR_W
+        self.assertAlmostEqual(self.x_of(body, b"Congratulazioni, sei un pappagallo."), indent, places=0)
+        self.assertAlmostEqual(self.x_of(body, b"EN Congratulazioni, sei un pap"), indent, places=0)
+
+    def test_parentheticals_centred(self):
+        trans = {s[0]: "(going through the list)" if s[1] == "paren" else "x" for s in self.segs}
+        body = b"".join(_pdf_objects(self.build(trans=trans)))
+        src_text = b"\\(esaminando la lista\\)"
+        tr_text = b"\\(going through the list\\)"
+        self.assertAlmostEqual(self.x_of(body, src_text),
+                               hal.PDF_MARGIN + (hal.PDF_COLS - 21) // 2 * hal.PDF_CHAR_W, places=0)
+        self.assertAlmostEqual(self.x_of(body, tr_text),
+                               hal.PDF_MARGIN + (hal.PDF_COLS - 24) // 2 * hal.PDF_CHAR_W, places=0)
+
+    def test_heading_then_translation_below(self):
+        trans = {s[0]: "INT. OPERATIONS TENT - SHORTLY AFTER" for s in self.segs if s[1] == "heading"}
+        body = b"".join(_pdf_objects(self.build(trans=trans)))
+        a = body.index(b"(INT. TENDA OPERAZIONI - POCO DOPO)")
+        b = body.index(b"(INT. OPERATIONS TENT - SHORTLY AFTER)")
+        self.assertLess(a, b)
+        self.assertIn(b"/FB 12 Tf", body[a - 80:a])
+
+    def test_cue_extension_translated(self):
+        els = [{"kind": "dialogue", "speaker": "MARTY (V.O.)", "parts": [["line", "Hi."]]}]
+        body = b"".join(_pdf_objects(self.build(els=els, trans={0: "Ciao."}, src="en", dst="it")))
+        self.assertIn(b"(MARTY \\(V.O.\\)) Tj", body)
+        self.assertIn(b"(MARTY \\(F.C.\\)) Tj", body)
 
     def test_missing_translation_marked(self):
-        body = b"".join(_pdf_objects(hal.build_bilingual_pdf(self.els, {}, "T", "S")))
-        self.assertIn(b"[traduzione mancante]", body)
+        self.assertIn(b"[traduzione mancante]", b"".join(_pdf_objects(self.build())))
 
     def test_escapes_and_accents(self):
-        els = [{"kind": "action", "text": "Lui (piano) dice \\ ciao — è così… ☃"}]
-        body = b"".join(_pdf_objects(hal.build_bilingual_pdf(els, {0: "He (quietly)"}, "T", "S")))
-        self.assertIn(b"Lui \\(piano\\) dice \\\\ ciao \x97 \xe8 cos\xec\x85 ?", body)
+        els = [{"kind": "action", "text": "Lui (piano) dice \\ ciao — è così… ☃ →"}]
+        body = b"".join(_pdf_objects(self.build(els=els, trans={0: "He (quietly)"})))
+        self.assertIn(b"Lui \\(piano\\) dice \\\\ ciao \x97 \xe8 cos\xec\x85 ? ->", body)
         self.assertIn(b"He \\(quietly\\)", body)
-
-    def test_arrow_kept_readable(self):
-        body = b"".join(_pdf_objects(hal.build_bilingual_pdf([], {}, "T", "Italiano → inglese")))
-        self.assertIn(b"Italiano -> inglese", body)
 
     def test_long_script_paginates(self):
         els = [{"kind": "action", "text": f"Riga numero {n} " * 8} for n in range(200)]
-        pdf = hal.build_bilingual_pdf(els, {}, "T", "S")
+        pdf = self.build(els=els)
         pages = int(re.search(rb"/Count (\d+)", pdf).group(1))
         self.assertGreater(pages, 20)
         self.assertEqual(len(_pdf_objects(pdf)), pages)
+        self.assertIn(f"({pages}) Tj".encode(), b"".join(_pdf_objects(pdf)))
+
+    def test_empty_script_still_one_page(self):
+        self.assertIn(b"/Count 1", self.build(els=[]))
 
     def test_wrap(self):
         self.assertEqual(hal._wrap("uno due tre", 7), ["uno due", "tre"])
@@ -8744,6 +8789,21 @@ class TestBilingualPdf(unittest.TestCase):
                          ("ARRIVAL. Sc. 56 ITA - IT-EN.pdf", "ARRIVAL. Sc. 56 ITA"))
         self.assertEqual(hal.translated_file_name("a/b:c.PDF", "en", "it")[0], "a b c - EN-IT.pdf")
         self.assertEqual(hal.translated_file_name(".pdf", "en", "it")[0], "Copione - EN-IT.pdf")
+
+
+class TestTranslateCue(unittest.TestCase):
+    def test_en_to_it(self):
+        self.assertEqual(hal.translate_cue("MARTY (V.O.)", "it"), ("MARTY (V.O.)", "MARTY (F.C.)"))
+        self.assertEqual(hal.translate_cue("KAY (O.S.) (CONT'D)", "it"), ("KAY (O.S.) (CONT'D)", "KAY (F.C.) (CONT.)"))
+
+    def test_it_to_en(self):
+        self.assertEqual(hal.translate_cue("LOUISE (F.C.)", "en"), ("LOUISE (F.C.)", "LOUISE (O.S.)"))
+        self.assertEqual(hal.translate_cue("WEBER (CONT.)", "en"), ("WEBER (CONT.)", "WEBER (CONT'D)"))
+
+    def test_nothing_to_translate(self):
+        self.assertEqual(hal.translate_cue("IAN", "it"), ("IAN", None))
+        self.assertEqual(hal.translate_cue("IAN (BEAT)", "it"), ("IAN (BEAT)", None))
+        self.assertEqual(hal.translate_cue("IAN (F.C.)", "it"), ("IAN (F.C.)", None))
 
 
 def _model_reply(content, finish="stop", tokens=(100, 50)):

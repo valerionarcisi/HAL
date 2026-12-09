@@ -10078,20 +10078,47 @@ def translate_screenplay(segs, src, dst, title, speakers, progress=None, model=N
             "cost_usd": cost, "model": model}
 
 
-# --- Bilingual PDF (phone-sized, stdlib only) -----------------------------------------
+# --- Bilingual PDF (layout A approved by Valerio; phone-sized, stdlib only) ---------
+# Courier ~12 pt on a narrow page; every block in the original with its
+# translation right under it in brown-grey italics; character name centred once;
+# parentheticals centred; small running header "title · EN → IT" + page number.
 
-PDF_PAGE_W, PDF_PAGE_H = 324.0, 576.0
+PDF_PAGE_W, PDF_PAGE_H = 360.0, 640.0
 PDF_MARGIN = 18.0
-PDF_FONT_SIZE = 10.0
-PDF_LEADING = 12.5
+PDF_FONT_SIZE = 12.0
+PDF_LEADING = 14.5
 PDF_CHAR_W = PDF_FONT_SIZE * 0.6  # Courier: every glyph is 600/1000 em wide
 PDF_COLS = int((PDF_PAGE_W - 2 * PDF_MARGIN) / PDF_CHAR_W)
+PDF_DIALOGUE_INDENT = 4
+PDF_HEADER_SIZE = 7.5
 _PDF_FONTS = {"R": "Courier", "B": "Courier-Bold", "I": "Courier-Oblique"}
 _PDF_SOURCE_COLOR = "0 0 0"
-_PDF_TRANSLATION_COLOR = "0.30 0.38 0.55"
-
-
+_PDF_TRANSLATION_COLOR = "0.478 0.416 0.333"  # #7a6a55
+_PDF_HEADER_COLOR = "0.45 0.45 0.45"
 _PDF_ASCII_FALLBACK = {"→": "->", "←": "<-", "↔": "<->", "≈": "~", "≠": "!=", "≤": "<=", "≥": ">="}
+
+# Cue extensions in the target language (V.O. / O.S. → F.C. and back).
+_CUE_EXTENSIONS = {
+    "it": {"V.O.": "F.C.", "O.S.": "F.C.", "O.C.": "F.C.", "VO": "F.C.", "OS": "F.C.", "CONT'D": "CONT.",
+           "CONT’D": "CONT.", "CONTD": "CONT.", "PHONE": "AL TELEFONO", "ON PHONE": "AL TELEFONO",
+           "INTO PHONE": "AL TELEFONO", "FILTERED": "FILTRATA"},
+    "en": {"F.C.": "O.S.", "FC": "O.S.", "FUORI CAMPO": "O.S.", "VOCE FUORI CAMPO": "V.O.", "V.F.C.": "V.O.",
+           "CONT.": "CONT'D", "CONTINUA": "CONT'D", "AL TELEFONO": "ON PHONE", "AL TEL.": "ON PHONE"},
+}
+
+
+def translate_cue(cue, dst):
+    """'MARTY (V.O.) (CONT'D)' -> ('MARTY (V.O.) (CONT'D)', 'MARTY (F.C.) (CONT.)') for dst='it';
+    the second item is None when no extension changes."""
+    name = speaker_name(cue)
+    extensions = re.findall(r"\(([^)]*)\)", cue[len(name):])
+    if not extensions:
+        return cue.strip(), None
+    table = _CUE_EXTENSIONS.get(dst, {})
+    mapped = [table.get(e.strip().upper(), e.strip()) for e in extensions]
+    if [m.upper() for m in mapped] == [e.strip().upper() for e in extensions]:
+        return cue.strip(), None
+    return cue.strip(), f"{name} " + " ".join(f"({m})" for m in mapped)
 
 
 def _pdf_text(s):
@@ -10134,42 +10161,81 @@ def _wrap(text, width):
     return lines or [""]
 
 
-def _layout_pairs(elements, translations):
-    """Each element -> a list of units; a unit is printable lines (font, color,
-    indent, text) kept on one page when it fits: a source part followed by its
-    translation (the speaker's name rides with the first one)."""
+def _row(font, color, text, indent=0, center=False):
+    """One printable line: (font, color, column, text). Centred rows get their column here."""
+    if center:
+        indent = max(0, (PDF_COLS - len(text)) // 2)
+    return (font, color, indent, text)
+
+
+def _layout_pairs(elements, translations, dst="it"):
+    """Each element -> a list of units; a unit is printable rows kept on one
+    page when it fits: a source part followed by its translation (the
+    character's name rides with the first one)."""
     groups, seg_id = [], 0
     missing = "[traduzione mancante]"
+    dialogue_width = PDF_COLS - 2 * PDF_DIALOGUE_INDENT
 
-    def pair(font, indent, text, trans):
-        rows = [(font, _PDF_SOURCE_COLOR, indent, l) for l in _wrap(text, PDF_COLS - indent)]
-        rows += [("I", _PDF_TRANSLATION_COLOR, indent, l) for l in _wrap(trans or missing, PDF_COLS - indent)]
+    def pair(text, trans, font="R", indent=0, width=PDF_COLS, center=False):
+        rows = [_row(font, _PDF_SOURCE_COLOR, l, indent, center) for l in _wrap(text, width)]
+        rows += [_row("I", _PDF_TRANSLATION_COLOR, l, indent, center) for l in _wrap(trans or missing, width)]
         return rows
 
     for e in elements:
         units = []
         if e["kind"] == "dialogue":
-            speaker = [("B", _PDF_SOURCE_COLOR, 8, e["speaker"][:PDF_COLS - 8])]
+            original, translated_cue = translate_cue(e["speaker"], dst)
+            cue = [_row("B", _PDF_SOURCE_COLOR, l, center=True) for l in _wrap(original, PDF_COLS)]
+            if translated_cue:
+                cue += [_row("I", _PDF_TRANSLATION_COLOR, l, center=True) for l in _wrap(translated_cue, PDF_COLS)]
             for kind, text in e["parts"]:
-                units.append(pair("R", 6 if kind == "paren" else 3, text, translations.get(seg_id)))
+                if kind == "paren":
+                    units.append(pair(text, translations.get(seg_id), width=dialogue_width, center=True))
+                else:
+                    units.append(pair(text, translations.get(seg_id), indent=PDF_DIALOGUE_INDENT,
+                                      width=dialogue_width))
                 seg_id += 1
-            units = [speaker + units[0]] + units[1:] if units else [speaker]
+            units = [cue + units[0]] + units[1:] if units else [cue]
+        elif e["kind"] == "transition":
+            text, trans = e["text"], translations.get(seg_id) or missing
+            width = max(len(text), len(trans))
+            indent = max(0, PDF_COLS - min(width, PDF_COLS))
+            units.append(pair(text, trans, indent=indent, width=PDF_COLS - indent))
+            seg_id += 1
         else:
-            font = "B" if e["kind"] == "heading" else "R"
-            indent = max(0, PDF_COLS - len(e["text"])) if e["kind"] == "transition" else 0
-            units.append(pair(font, min(indent, PDF_COLS // 2), e["text"], translations.get(seg_id)))
+            units.append(pair(e["text"], translations.get(seg_id), font="B" if e["kind"] == "heading" else "R"))
             seg_id += 1
         groups.append(units)
     return groups
 
 
-def build_bilingual_pdf(elements, translations, title, subtitle):
-    """PDF bytes: alternating source/translation blocks on narrow pages."""
-    max_lines = int((PDF_PAGE_H - 2 * PDF_MARGIN - 14) / PDF_LEADING)
-    header = [("B", _PDF_SOURCE_COLOR, 0, l) for l in _wrap(title, PDF_COLS)]
-    header += [("I", _PDF_TRANSLATION_COLOR, 0, l) for l in _wrap(subtitle, PDF_COLS)]
-    pages, cur = [], list(header) + [None]
-    for units in _layout_pairs(elements, translations):
+def _pdf_header_ops(title, src, dst, number):
+    """Small running header: 'title · EN → IT' on the left, the page number on the right.
+    The arrow comes from the standard Symbol font, which Courier lacks."""
+    y = PDF_PAGE_H - PDF_MARGIN + 2
+    cw = PDF_HEADER_SIZE * 0.6
+    left = title if len(title) <= 34 else title[:33] + "…"
+    left = f"{left} · {src.upper()} "
+    number_text = str(number)
+    x_num = PDF_PAGE_W - PDF_MARGIN - len(number_text) * cw
+    arrow_x = PDF_MARGIN + len(left) * cw
+    after_x = arrow_x + PDF_HEADER_SIZE * 0.987
+    return [
+        f"BT /FR {PDF_HEADER_SIZE:g} Tf {_PDF_HEADER_COLOR} rg {PDF_MARGIN:.1f} {y:.1f} Td (".encode()
+        + _pdf_text(left) + b") Tj ET",
+        f"BT /FS {PDF_HEADER_SIZE:g} Tf {_PDF_HEADER_COLOR} rg {arrow_x:.1f} {y:.1f} Td (\\256) Tj ET".encode(),
+        f"BT /FR {PDF_HEADER_SIZE:g} Tf {_PDF_HEADER_COLOR} rg {after_x:.1f} {y:.1f} Td ( {dst.upper()}) Tj ET".encode(),
+        f"BT /FR {PDF_HEADER_SIZE:g} Tf {_PDF_HEADER_COLOR} rg {x_num:.1f} {y:.1f} Td ({number_text}) Tj ET".encode(),
+        f"{_PDF_HEADER_COLOR} RG 0.4 w {PDF_MARGIN:.1f} {y - 4:.1f} m {PDF_PAGE_W - PDF_MARGIN:.1f} {y - 4:.1f} l S".encode(),
+    ]
+
+
+def build_bilingual_pdf(elements, translations, title, src, dst):
+    """PDF bytes in layout A: alternating source/translation blocks on narrow pages."""
+    top = PDF_MARGIN + 14
+    max_lines = int((PDF_PAGE_H - top - PDF_MARGIN) / PDF_LEADING)
+    pages, cur = [], []
+    for units in _layout_pairs(elements, translations, dst):
         if cur:
             cur.append(None)
         for rows in units:
@@ -10181,7 +10247,7 @@ def build_bilingual_pdf(elements, translations, title, subtitle):
                     pages.append(cur)
                     cur = []
                 cur.append(row)
-    if cur:
+    if cur or not pages:
         pages.append(cur)
 
     objects = []
@@ -10192,21 +10258,21 @@ def build_bilingual_pdf(elements, translations, title, subtitle):
 
     font_ids = {key: add(f"<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>".encode())
                 for key, name in _PDF_FONTS.items()}
+    font_ids["S"] = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>")
     pages_id = add(b"")
     page_ids = []
     font_res = " ".join(f"/F{k} {v} 0 R" for k, v in font_ids.items())
     for number, rows in enumerate(pages, 1):
-        ops = []
-        y = PDF_PAGE_H - PDF_MARGIN - PDF_FONT_SIZE
-        for row in rows:
-            if row is not None:
-                font, color, indent, text = row
-                ops.append(f"BT /F{font} {PDF_FONT_SIZE:g} Tf {color} rg {PDF_MARGIN + indent * PDF_CHAR_W:.1f} {y:.1f} Td (".encode()
-                           + _pdf_text(text) + b") Tj ET")
-                y -= PDF_LEADING
-            else:
+        ops = _pdf_header_ops(title, src, dst, number)
+        y = PDF_PAGE_H - top - PDF_FONT_SIZE
+        for n, row in enumerate(rows):
+            if row is None:
                 y -= PDF_LEADING * 0.6
-        ops.append(f"BT /FR 8 Tf 0.5 0.5 0.5 rg {PDF_PAGE_W / 2 - 10:.1f} {PDF_MARGIN - 6:.1f} Td ({number}/{len(pages)}) Tj ET".encode())
+                continue
+            font, color, indent, text = row
+            ops.append(f"BT /F{font} {PDF_FONT_SIZE:g} Tf {color} rg {PDF_MARGIN + indent * PDF_CHAR_W:.1f} {y:.1f} Td (".encode()
+                       + _pdf_text(text) + b") Tj ET")
+            y -= PDF_LEADING
         stream = zlib.compress(b"\n".join(ops))
         content_id = add(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
         page_ids.append(add(
@@ -10214,7 +10280,7 @@ def build_bilingual_pdf(elements, translations, title, subtitle):
             f"/Resources << /Font << {font_res} >> >> /Contents {content_id} 0 R >>".encode()))
     objects[pages_id - 1] = (f"<< /Type /Pages /Count {len(page_ids)} /Kids ["
                              + " ".join(f"{p} 0 R" for p in page_ids) + "] >>").encode()
-    info_id = add(b"<< /Title (" + _pdf_text(title) + b") /Producer (HAL) >>")
+    info_id = add(b"<< /Title (" + _pdf_text(f"{title} - {src.upper()}-{dst.upper()}") + b") /Producer (HAL) >>")
     catalog_id = add(f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode())
 
     out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
@@ -10565,8 +10631,7 @@ def do_script_translate(key, msg_id=None):
     if done == 0:
         return _script_fail(key, msg_id, "❌ L'AI non ha restituito nessuna traduzione. Riprova più tardi. "
                                          f"Speso: {eur_text(result['cost_usd'])}.", work_dir)
-    subtitle = f"{LANG_NAMES.get(src, src).capitalize()} → {LANG_NAMES[dst]} · tradotto da HAL con Claude"
-    pdf = build_bilingual_pdf(elements, result["translations"], title, subtitle)
+    pdf = build_bilingual_pdf(elements, result["translations"], title, src, dst)
     gaps = len(segs) - done
     gap_note = f"\n⚠️ {gaps} blocchi non tradotti: nel PDF li trovi segnati." if gaps else ""
     spent = f"Speso: {eur_text(result['cost_usd'])}."
