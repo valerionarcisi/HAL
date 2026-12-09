@@ -261,6 +261,12 @@ A free-text message containing a link (`http(s)://` or `magnet:`) is not a libra
   - file / archive.org → `pending_links[<key>]` in `requests.json` (`file_url`, `filename`, `size`, `candidates`); confident → `do_link_download` right away; ambiguous → `link_pick:<key>:<tmdb_id>` / `link_cancel:<key>` buttons → `link_download` job.
 - **Download** (`do_link_download`): the film is added to Radarr without search (so the file is matched, and its folder name is reused); if Radarr already has a file, HAL stops and says so. The file streams to `/media/films/.hal-incoming/` (same volume as the library, retries like archive.org), HTML login/error pages are rejected, then `remux_to_mkv` (no re-encode) and `install_to_library(..., folder_name=<Radarr folder>)` + `DownloadedMoviesScan`. The staging folder is removed when empty. Radarr unreachable → installed as `Title (Year)` anyway.
 
+#### Google Drive
+
+- Folders (`/drive/folders/<id>`, pasted or linked from a post) are listed from `drive.google.com/embeddedfolderview?id=<id>` (public, no API key). Video files become download sources (one → downloaded, several → `link_src` buttons); `.srt` files in the folder are saved next to the film as `<film>.<lang>.srt` (language from the name, else `detect_language_from_srt`). A folder with no video never falls back to Radarr: HAL says so.
+- Files (`/file/d/<id>`, `?id=<id>`) go through `resolve_drive_download`: big files first answer with a "virus scan" page; its `download-form` (action + hidden `id`, `export`, `confirm`, `uuid`) is submitted. The uuid expires, so the download step resolves again right before streaming.
+- Drive limits how many times a file can be downloaded per day and counts every opened download, even aborted ones. Probes therefore ask for one byte (`Range: bytes=0-0`, size from `Content-Range`). When Drive answers with its "Quota exceeded" page (at probe or download time) HAL explains that the block usually lifts within 24 hours. HAL does NOT split the download into ranged chunks to get around that limit.
+
 ### Language-targeted download (`--lang` flag)
 
 `/scarica` accepts an optional `--lang CODE` flag that filters the Radarr Interactive Search release list and triggers post-grab audio verification once the file lands on disk.

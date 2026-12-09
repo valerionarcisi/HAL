@@ -7540,8 +7540,8 @@ class TestXPostLinks(unittest.TestCase):
         links = ["https://drive.google.com/file/d/ID1/view", "https://archive.org/details/heat_1995",
                  "https://www.repubblica.it/articolo", "https://x.com/a/status/2", "https://twitter.com/hashtag/x"]
         sources = hal.find_download_sources(links, resolver=lambda u: u, prober=prober)
-        self.assertEqual([s["kind"] for s in sources], ["direct", "archive"])
-        self.assertEqual(sources[0]["url"], "https://drive.google.com/file/d/ID1/view")
+        self.assertEqual([s["kind"] for s in sources], ["drive", "archive"])
+        self.assertEqual(sources[0]["drive_id"], "ID1")
 
     def test_find_download_sources_unreachable_link(self):
         def prober(url, read_page=True):
@@ -7631,6 +7631,220 @@ class TestXPostWithFiles(_LinkFlowFixture):
         with patch.object(hal, "do_link_download", side_effect=AssertionError("unknown film")):
             hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
         self.assertIn("non scarico niente", self.last_text())
+
+
+_DRIVE_FOLDER_HTML = (
+    '<div class="flip-entries">'
+    '<div class="flip-entry" id="entry-VID1" tabindex="0" role="link"><div class="flip-entry-info">'
+    '<a href="https://drive.google.com/file/d/VID1/view?usp=drive_web"><div class="flip-entry-title">'
+    'Tardes de Soledad (2024) 1080p.mkv</div></a></div></div>'
+    '<div class="flip-entry" id="entry-SUB1"><div class="flip-entry-title">Tardes.de.Soledad.ITA.srt</div></div>'
+    '<div class="flip-entry" id="entry-TXT1"><div class="flip-entry-title">info &amp; credits.txt</div></div>'
+    '</div>')
+
+_DRIVE_CONFIRM_HTML = (
+    '<form id="download-form" action="https://drive.usercontent.google.com/download" method="get">'
+    '<input type="submit" id="uc-download-link" value="Download anyway"/>'
+    '<input type="hidden" name="id" value="VID1"><input type="hidden" name="export" value="download">'
+    '<input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="u-123"></form>')
+
+
+class TestDriveLinks(unittest.TestCase):
+    def test_folder_and_file_ids(self):
+        self.assertEqual(hal.drive_folder_id("https://drive.google.com/drive/folders/1RBm_x-Q?usp=sharing"), "1RBm_x-Q")
+        self.assertEqual(hal.drive_folder_id("https://drive.google.com/drive/u/0/folders/ABC"), "ABC")
+        self.assertIsNone(hal.drive_folder_id("https://example.com/drive/folders/ABC"))
+        self.assertEqual(hal.drive_file_id("https://drive.google.com/file/d/F1/view?usp=sharing"), "F1")
+        self.assertEqual(hal.drive_file_id("https://drive.google.com/uc?export=download&id=F2"), "F2")
+        self.assertIsNone(hal.drive_file_id("https://drive.google.com/drive/folders/ABC"))
+
+    def test_classify(self):
+        self.assertEqual(hal.classify_link("https://drive.google.com/drive/folders/ABC?usp=sharing"), "drive_folder")
+        self.assertEqual(hal.classify_link("https://drive.google.com/file/d/F1/view"), "drive_file")
+
+    def test_list_folder(self):
+        files = hal.list_drive_folder("FOLDER", opener=lambda req, timeout=20: _FakeResponse(_DRIVE_FOLDER_HTML.encode()))
+        self.assertEqual(files, [{"id": "VID1", "name": "Tardes de Soledad (2024) 1080p.mkv"},
+                                 {"id": "SUB1", "name": "Tardes.de.Soledad.ITA.srt"},
+                                 {"id": "TXT1", "name": "info & credits.txt"}])
+
+    def test_folder_sources_keep_videos_and_carry_subtitles(self):
+        lister = lambda fid: [{"id": "VID1", "name": "Film (2024).mkv"}, {"id": "SUB1", "name": "Film.ITA.srt"},
+                              {"id": "TXT1", "name": "readme.txt"}]
+        sources = hal.drive_folder_sources("https://drive.google.com/drive/folders/F", lister=lister)
+        self.assertEqual([(s["kind"], s["drive_id"], s["name"]) for s in sources], [("drive", "VID1", "Film (2024).mkv")])
+        self.assertEqual(sources[0]["subtitles"], [{"id": "SUB1", "name": "Film.ITA.srt"}])
+
+    def test_unreadable_folder(self):
+        def boom(fid):
+            raise urllib.error.HTTPError("u", 404, "nf", {}, None)
+        self.assertEqual(hal.drive_folder_sources("https://drive.google.com/drive/folders/F", lister=boom), [])
+
+    def test_small_file_downloads_directly(self):
+        direct = {"kind": "direct", "final_url": "https://u/1", "filename": "a.mkv", "size": 5, "html": None}
+        self.assertEqual(hal.resolve_drive_download("F", prober=lambda url, read_page=True: direct), direct)
+
+    def test_large_file_confirm_page_uses_uuid(self):
+        calls = []
+
+        def prober(url, read_page=True):
+            calls.append(url)
+            if "uuid=" not in url:
+                return {"kind": "page", "final_url": url, "filename": None, "size": None, "html": _DRIVE_CONFIRM_HTML}
+            return {"kind": "direct", "final_url": url, "filename": "Tardes de Soledad (2024) 1080p.mkv",
+                    "size": 5762482952, "html": None}
+        out = hal.resolve_drive_download("VID1", prober=prober)
+        self.assertEqual(out["size"], 5762482952)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(calls[1]).query))
+        self.assertEqual(query, {"id": "VID1", "export": "download", "confirm": "t", "uuid": "u-123"})
+
+    def test_quota_page_raises_quota_error(self):
+        def prober(url, read_page=True):
+            if "uuid=" not in url:
+                return {"kind": "page", "final_url": url, "filename": None, "size": None, "html": _DRIVE_CONFIRM_HTML}
+            return {"kind": "page", "final_url": url, "filename": None, "size": None,
+                    "html": "<!DOCTYPE html><html><head><title>Google Drive - Quota exceeded</title>"}
+        with self.assertRaisesRegex(hal.CercaDownloadError, hal._DRIVE_QUOTA_ERROR):
+            hal.resolve_drive_download("VID1", prober=prober)
+
+    def test_probe_first_byte_only_reads_total_size(self):
+        seen = {}
+
+        def opener(req, timeout=20):
+            seen.update(req.headers)
+            return _FakeResponse(b"\x1a", {"Content-Type": "application/octet-stream", "Content-Length": "1",
+                                            "Content-Range": "bytes 0-0/5762482952",
+                                            "Content-Disposition": 'attachment; filename="Film (2024).mkv"'})
+        out = hal.probe_link("https://drive.usercontent.google.com/download?id=x", opener=opener, first_byte_only=True)
+        self.assertEqual(seen.get("Range"), "bytes=0-0")
+        self.assertEqual((out["kind"], out["size"]), ("direct", 5762482952))
+
+    def test_private_file_raises(self):
+        page = {"kind": "page", "final_url": "x", "filename": None, "size": None, "html": "<html>Sign in</html>"}
+        with self.assertRaises(hal.CercaDownloadError):
+            hal.resolve_drive_download("F", prober=lambda url, read_page=True: page)
+
+    def test_subtitle_language(self):
+        self.assertEqual(hal._subtitle_lang("Film.ITA.srt"), "it")
+        self.assertEqual(hal._subtitle_lang("Film (2024).en.srt"), "en")
+        self.assertEqual(hal._subtitle_lang("Film.srt"), "und")
+
+
+class TestDriveFlow(_LinkFlowFixture):
+    FOLDER = "https://drive.google.com/drive/folders/1RBmL8QrIb_9xwWGcs-FDUqtFPxD_AQhB?usp=sharing"
+
+    def setUp(self):
+        super().setUp()
+        self._orig_drive = {k: getattr(hal, k) for k in ["list_drive_folder", "resolve_drive_download"]}
+        hal.resolve_drive_download = lambda fid, prober=None: {
+            "kind": "direct", "final_url": f"https://drive.usercontent.google.com/download?id={fid}&uuid=u",
+            "filename": "Tardes de Soledad (2024) 1080p.mkv" if fid == "VID1" else f"{fid}.mkv",
+            "size": 5762482952, "html": None}
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [
+            _cand(975324, "Afternoons of Solitude", 2025, original_title="Tardes de soledad")]
+
+    def tearDown(self):
+        for k, v in self._orig_drive.items():
+            setattr(hal, k, v)
+        super().tearDown()
+
+    def test_folder_with_one_film_is_downloaded_not_sent_to_radarr(self):
+        hal.list_drive_folder = lambda fid: [{"id": "VID1", "name": "Tardes de Soledad (2024) 1080p.mkv"}]
+        calls = []
+        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append((key, tmdb_id))):
+            hal.do_link(self.FOLDER, progress_msg_id=7)
+        self.assertEqual(calls[0][1], 975324)
+        self.assertEqual(self.releases, [])
+        entry = self.requests["pending_links"][calls[0][0]]
+        self.assertEqual(entry["drive_id"], "VID1")
+
+    def test_folder_with_two_films_asks(self):
+        hal.list_drive_folder = lambda fid: [{"id": "VID1", "name": "A (2024).mkv"}, {"id": "VID2", "name": "B (2020).mp4"}]
+        with patch.object(hal, "do_link_download", side_effect=AssertionError("must ask")):
+            hal.do_link(self.FOLDER, progress_msg_id=7)
+        rows = self.edited[-1][2]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([r[0]["callback_data"].split(":")[0] for r in rows], ["link_src", "link_src", "link_cancel"])
+        self.assertIn("Drive", self.edited[-1][1])
+
+    def test_folder_without_videos_explains_and_skips_radarr(self):
+        hal.list_drive_folder = lambda fid: [{"id": "D1", "name": "notes.pdf"}]
+        hal.do_link(self.FOLDER, progress_msg_id=7)
+        self.assertIn("non trovo video", self.last_text())
+        self.assertEqual(self.releases, [])
+
+    def test_x_post_with_drive_folder(self):
+        hal.fetch_x_post = lambda url: {"text": "Tardes de soledad (2024) Dir. Albert Serra 1080p",
+                                        "links": ["https://t.co/abc"]}
+        hal.resolve_short_link = lambda url, opener=None: self.FOLDER
+        hal.list_drive_folder = lambda fid: [{"id": "VID1", "name": "Tardes de Soledad (2024) 1080p.mkv"}]
+        seen, calls = [], []
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: (seen.append((q, year)), [
+            _cand(975324, "Afternoons of Solitude", 2025, original_title="Tardes de soledad")])[1]
+        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
+            hal.do_link("https://x.com/siesdarius/status/2129367081460359367?s=52", progress_msg_id=7)
+        self.assertEqual(seen[0], ("Tardes de Soledad", 2024))
+        self.assertEqual(calls, [975324])
+        self.assertEqual(self.releases, [])
+
+    def test_single_drive_file_link(self):
+        calls = []
+        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
+            hal.do_link("https://drive.google.com/file/d/VID1/view?usp=sharing", progress_msg_id=7)
+        self.assertEqual(calls, [975324])
+
+    def test_private_drive_file_is_reported(self):
+        def private(fid, prober=None):
+            raise hal.CercaDownloadError("Google Drive did not hand over the file")
+        hal.resolve_drive_download = private
+        hal.do_link("https://drive.google.com/file/d/VID1/view", progress_msg_id=7)
+        self.assertIn("Google Drive non mi dà il file", self.last_text())
+        self.assertEqual(self.releases, [])
+
+    def test_quota_exceeded_is_explained(self):
+        def quota(fid, prober=None):
+            raise hal.CercaDownloadError(hal._DRIVE_QUOTA_ERROR)
+        hal.resolve_drive_download = quota
+        hal.do_link(self.FOLDER, progress_msg_id=7)
+        self.assertIn("24 ore", self.last_text())
+        self.assertEqual(self.releases, [])
+
+    def test_quota_page_saved_instead_of_film_is_explained(self):
+        self.requests["pending_links"] = {"k1": {
+            "file_url": "https://old", "drive_id": "VID1", "filename": "F.mkv", "size": 4, "subtitles": [],
+            "candidates": [_cand(975324, "Afternoons of Solitude", 2025)]}}
+
+        def fake_download(url, dest, progress_cb=None, opener=None, **k):
+            with open(dest, "w") as f:
+                f.write("<!DOCTYPE html><html><head><title>Google Drive - Quota superata</title></head></html>")
+            return dest
+        with patch.object(hal, "download_archive_org", side_effect=fake_download):
+            hal.do_link_download("k1", 975324, msg_id=7)
+        self.assertIn("24 ore", self.last_text())
+        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Afternoons of Solitude (2025)")))
+
+    def test_download_uses_fresh_drive_url_and_saves_subtitles(self):
+        self.requests["pending_links"] = {"k1": {
+            "file_url": "https://old", "drive_id": "VID1", "filename": "Tardes de Soledad (2024) 1080p.mkv",
+            "size": 4, "subtitles": [{"id": "SUB1", "name": "Tardes.ITA.srt"}],
+            "candidates": [_cand(975324, "Afternoons of Solitude", 2025)]}}
+        urls = []
+
+        def fake_download(url, dest, progress_cb=None, opener=None, **k):
+            urls.append(url)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(b"1\n00:00:01,000 --> 00:00:02,000\nciao\n" if dest.endswith(".srt") else b"\x1aE\xdf\xa3mkv")
+            if progress_cb:
+                progress_cb(4, 4)
+            return dest
+        with patch.object(hal, "download_archive_org", side_effect=fake_download), \
+             patch.object(hal, "remux_to_mkv", side_effect=AssertionError("mkv needs no remux")):
+            hal.do_link_download("k1", 975324, msg_id=7)
+        self.assertTrue(urls[0].startswith("https://drive.usercontent.google.com/download?id=VID1"))
+        folder = os.path.join(hal.CERCA_DOWNLOAD_DIR, "Afternoons of Solitude (2025)")
+        self.assertEqual(sorted(os.listdir(folder)),
+                         ["Afternoons of Solitude (2025).it.srt", "Afternoons of Solitude (2025).mkv"])
+        self.assertIn("sottotitoli: IT", self.last_text())
 
 
 if __name__ == "__main__":
