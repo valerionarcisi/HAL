@@ -8132,6 +8132,13 @@ class TestDoLinkRouting(_LinkFlowFixture):
         self.assertIn("1fichier", self.last_text())
         self.assertEqual(self.releases, [])
 
+    def test_known_unsupported_service_is_named_even_on_error(self):
+        def boom(url, **kw):
+            raise urllib.error.HTTPError(url, 404, "nf", {}, None)
+        hal.probe_link = boom
+        hal.do_link("https://1fichier.com/?abc123", progress_msg_id=7)
+        self.assertIn("1fichier", self.last_text())
+
     def test_resolver_refusal_is_explained(self):
         with patch.object(hal, "_fetch_json", return_value=[-17]):
             hal.do_link("https://mega.nz/file/abcdefgh#k", progress_msg_id=7)

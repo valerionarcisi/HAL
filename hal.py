@@ -7966,6 +7966,11 @@ def do_link(text, progress_msg_id=None):
         if user_hints:
             # The title Valerio typed is enough to go through Radarr.
             return _link_route_page(url, {}, user_hints, msg_id)
+        known = _known_file_host(url)
+        if known:
+            return _edit_or_send(msg_id, f"🔒 È un link di <b>{html.escape(known)}</b>: da questo servizio non so "
+                                         f"ancora scaricare (e il link ora risponde con un errore).\n"
+                                         f"👉 Se hai un link Drive, Dropbox, MEGA, WeTransfer o diretto, mandami quello.")
         code = getattr(e, "code", None)
         reason = f"Il sito risponde con un errore ({code})." if code else "Non riesco ad aprire il link."
         _link_not_understood(msg_id, url, reason)
