@@ -6412,10 +6412,11 @@ def _link_request(url):
     })
 
 
-def probe_link(url, opener=None, timeout=20):
+def probe_link(url, opener=None, timeout=20, read_page=True):
     """Open `url` and look at what comes back without downloading a video.
     Returns {kind: 'direct'|'page', final_url, filename, size, html}. `html` is
-    the decoded page (capped) for pages, None for files. Raises on network errors."""
+    the decoded page (capped) for pages, None for files or when `read_page` is
+    False. Raises on network errors."""
     opener = opener or urllib.request.urlopen
     with opener(_link_request(url), timeout=timeout) as resp:
         headers = resp.headers
@@ -6431,6 +6432,8 @@ def probe_link(url, opener=None, timeout=20):
             content_type.startswith(("video/", "application/x-matroska")) or looks_like_video_name)
         if is_file:
             return {"kind": "direct", "final_url": final_url, "filename": filename, "size": size, "html": None}
+        if not read_page:
+            return {"kind": "page", "final_url": final_url, "filename": None, "size": None, "html": None}
         raw = resp.read(_LINK_PAGE_MAX_BYTES)
         charset = "utf-8"
         m = re.search(r"charset=([\w-]+)", content_type)
@@ -6626,9 +6629,10 @@ def ask_llm_for_films(text, opener=None):
     return out
 
 
-def fetch_x_post_text(url, opener=None):
-    """Text of an X/Twitter post via the public oEmbed endpoint (no login, no JS).
-    Returns '' on failure."""
+def fetch_x_post(url, opener=None):
+    """Text and link targets of an X/Twitter post via the public oEmbed endpoint
+    (no login, no JS). Links come back as t.co short links. Returns
+    {"text": "", "links": []} on failure."""
     opener = opener or urllib.request.urlopen
     parsed = urllib.parse.urlparse(url)
     canonical = urllib.parse.urlunparse(("https", "twitter.com", parsed.path, "", "", ""))
@@ -6639,10 +6643,87 @@ def fetch_x_post_text(url, opener=None):
             data = json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         log.warning(f"  link: X oEmbed failed: {e}")
-        return ""
+        return {"text": "", "links": []}
     page = parse_page(data.get("html") or "")
-    hrefs = " ".join(page["hrefs"])
-    return f"{page['text']} {hrefs}".strip()
+    links = [h for h in dict.fromkeys(page["hrefs"]) if h.lower().startswith(("http://", "https://"))]
+    return {"text": page["text"], "links": links}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_TCO_REFRESH_RE = re.compile(r"""url=([^"'>\s]+)""", re.IGNORECASE)
+
+
+def resolve_short_link(url, opener=None):
+    """Where a t.co link points, read from its first redirect only (the target
+    may be a multi-GB file we must not start downloading). Other links and
+    failures come back unchanged."""
+    if (urllib.parse.urlparse(url).hostname or "").lower() != "t.co":
+        return url
+    opener = opener or urllib.request.build_opener(_NoRedirect).open
+    req = urllib.request.Request(url, headers={"User-Agent": "HAL/1.0"})
+    try:
+        with opener(req, timeout=15) as resp:
+            body = resp.read(20000).decode("utf-8", errors="replace")
+        m = _TCO_REFRESH_RE.search(body)
+        return html.unescape(m.group(1)) if m else url
+    except urllib.error.HTTPError as e:
+        location = e.headers.get("Location") if e.headers else None
+        return location or url
+    except Exception as e:
+        log.warning(f"  link: cannot expand t.co link: {e}")
+        return url
+
+
+_LINK_MAX_POST_LINKS = 6
+
+
+def find_download_sources(links, resolver=None, prober=None):
+    """Among the links of a post, the ones that lead to a video file:
+    archive.org items, direct video URLs, Dropbox/Drive shares or any link
+    that answers with a video. Returns [{url, kind: 'archive'|'direct', probe}]."""
+    resolver = resolver or resolve_short_link
+    prober = prober or probe_link
+    sources = []
+    seen = set()
+    for link in links[:_LINK_MAX_POST_LINKS]:
+        target = resolver(link)
+        host = (urllib.parse.urlparse(target).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if target in seen or host in _LINK_X_HOSTS or host == "pic.twitter.com" or host == "t.co":
+            continue
+        seen.add(target)
+        kind = classify_link(target)
+        if kind == "archive":
+            sources.append({"url": target, "kind": "archive", "probe": None})
+            continue
+        if kind not in ("direct", "page"):
+            continue
+        download_url = normalize_download_url(target)
+        try:
+            probe = prober(download_url, read_page=False)
+        except Exception as e:
+            log.info(f"  link: post link not reachable ({host}): {e}")
+            probe = None
+        if kind == "direct" or (probe and probe["kind"] == "direct"):
+            probe = probe or {"kind": "page", "final_url": download_url, "filename": None, "size": None, "html": None}
+            sources.append({"url": target, "kind": "direct", "probe": probe})
+    log.info(f"  link: post links={len(links)} downloadable={len(sources)}")
+    return sources
+
+
+def _source_label(src):
+    if src["kind"] == "archive":
+        return "📦 archive.org: " + urllib.parse.unquote(urllib.parse.urlparse(src["url"]).path).split("/")[2]
+    probe = src.get("probe") or {}
+    name = probe.get("filename") or os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(src["url"]).path))
+    host = (urllib.parse.urlparse(src["url"]).hostname or "").removeprefix("www.")
+    size = f" ({_human_size(probe['size'])})" if probe.get("size") else ""
+    return f"🎞 {name or host}{size} — {host}"
 
 
 def tmdb_movie_by_id(tmdb_id, opener=None):
@@ -6879,11 +6960,7 @@ def do_link(text, progress_msg_id=None):
         if kind == "archive":
             return _link_route_archive(url, user_hints, progress_msg_id)
         if kind == "x":
-            post_text = fetch_x_post_text(url)
-            if not post_text and not user_hints:
-                return _link_not_understood(progress_msg_id, url, "Non riesco a leggere il post (forse è privato o cancellato).")
-            page = {"title": "", "meta": {}, "json_ld": [], "hrefs": [], "text": post_text}
-            return _link_route_page(url, page, user_hints, progress_msg_id)
+            return _link_route_x_post(url, user_hints, progress_msg_id)
 
         download_url = normalize_download_url(url)
         probe = probe_link(download_url)
@@ -6898,6 +6975,54 @@ def do_link(text, progress_msg_id=None):
         code = getattr(e, "code", None)
         reason = f"Il sito risponde con un errore ({code})." if code else "Non riesco ad aprire il link."
         _link_not_understood(progress_msg_id, url, reason)
+
+
+def _link_route_x_post(url, user_hints, msg_id):
+    """An X post: if it links to a video file, download that file; otherwise the
+    post only names the film and goes through Radarr."""
+    post = fetch_x_post(url)
+    targets = [resolve_short_link(link) for link in post["links"][:_LINK_MAX_POST_LINKS]]
+    sources = find_download_sources(targets) if targets else []
+    post_text = post["text"]
+    if len(sources) == 1:
+        return _route_download_source(sources[0], user_hints, post_text, msg_id)
+    if len(sources) > 1:
+        key = _link_hash(url)
+        requests_state = load_requests()
+        requests_state.setdefault("pending_links", {})[key] = {
+            "sources": sources,
+            "post_text": post_text,
+            "user_hints": user_hints,
+            "ts": datetime.now().isoformat(),
+        }
+        save_requests(requests_state)
+        rows = [[{"text": _source_label(src)[:60], "callback_data": f"link_src:{key}:{i}"}]
+                for i, src in enumerate(sources[:_LINK_MAX_CANDIDATES])]
+        rows.append([{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}])
+        return _edit_or_send(msg_id, f"🔗 Nel post ci sono {len(sources)} file da scaricare. Quale prendo?",
+                             reply_markup={"inline_keyboard": rows})
+    if not post_text and not user_hints:
+        return _link_not_understood(msg_id, url, "Non riesco a leggere il post (forse è privato o cancellato).")
+    # Expanded targets may be IMDb/TMDb links that name the film exactly.
+    page = {"title": "", "meta": {}, "json_ld": [], "hrefs": [], "text": f"{post_text} {' '.join(targets)}".strip()}
+    return _link_route_page(url, page, user_hints, msg_id)
+
+
+def _route_download_source(src, user_hints, context_text, msg_id):
+    if src["kind"] == "archive":
+        return _link_route_archive(src["url"], user_hints, msg_id, context_text=context_text)
+    return _link_route_file(src["url"], src["probe"], user_hints, msg_id, context_text=context_text)
+
+
+def do_link_source(key, index, msg_id=None):
+    """Queue worker: the file Valerio picked among several in a post."""
+    requests_state = load_requests()
+    entry = requests_state.get("pending_links", {}).get(key)
+    sources = (entry or {}).get("sources") or []
+    if not (0 <= index < len(sources)):
+        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
+    _drop_pending_link(key)
+    _route_download_source(sources[index], entry.get("user_hints") or [], entry.get("post_text") or "", msg_id)
 
 
 def _link_not_understood(msg_id, url, reason):
@@ -6965,7 +7090,7 @@ def _offer_radarr_candidates(candidates, confident, msg_id, intro):
                   reply_markup={"inline_keyboard": rows})
 
 
-def _link_route_archive(url, user_hints, msg_id):
+def _link_route_archive(url, user_hints, msg_id, context_text=""):
     identifier = urllib.parse.unquote(urllib.parse.urlparse(url).path).split("/")[2]
     item = _archive_item(identifier)
     if not item:
@@ -6975,10 +7100,11 @@ def _link_route_archive(url, user_hints, msg_id):
              or guess_films_from_text(item["title"])
              or identify_film_in_filename(item["file_name"])[0]
              or [{"title": item["title"], "year": item["year"]}])
-    _offer_file_download(url, file_url, item["file_name"], item["size"], hints, msg_id)
+    _offer_file_download(url, file_url, item["file_name"], item["size"], hints, msg_id,
+                         context_text="" if user_hints else context_text)
 
 
-def _link_route_file(url, probe, user_hints, msg_id):
+def _link_route_file(url, probe, user_hints, msg_id, context_text=""):
     # A share link may answer with a web page; the name in the pasted URL still tells the film.
     url_name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path))
     filename = probe.get("filename") if probe.get("kind") == "direct" else None
@@ -6986,11 +7112,24 @@ def _link_route_file(url, probe, user_hints, msg_id):
     hints, is_series = identify_film_in_filename(filename)
     if is_series and not user_hints:
         return _edit_or_send(msg_id, "📺 Il file sembra un episodio di una serie: per ora dai link scarico solo film.")
-    _offer_file_download(url, probe["final_url"], filename, probe.get("size"), user_hints or hints, msg_id)
+    _offer_file_download(url, probe["final_url"], filename, probe.get("size"), user_hints or hints, msg_id,
+                         context_text="" if user_hints else context_text)
 
 
-def _offer_file_download(page_url, file_url, filename, size, hints, msg_id):
-    candidates, confident = match_films_on_tmdb(hints)
+def _offer_file_download(page_url, file_url, filename, size, hints, msg_id, context_text=""):
+    candidates, confident = match_films_on_tmdb(hints) if hints else ([], False)
+    if not confident and context_text:
+        # The file name is not enough: the post around the link may name the film.
+        ctx_hints, ctx_tmdb, ctx_imdb, _ = identify_film_in_page(
+            {"title": "", "meta": {}, "json_ld": [], "hrefs": [], "text": context_text}, "")
+        ctx_candidates, ctx_confident = match_films_on_tmdb(ctx_hints, ctx_tmdb, ctx_imdb)
+        if ctx_confident or not candidates:
+            candidates, confident = ctx_candidates, ctx_confident
+        else:
+            for c in ctx_candidates:
+                if all(x["tmdb_id"] != c["tmdb_id"] for x in candidates):
+                    candidates.append(c)
+            candidates = candidates[:_LINK_MAX_CANDIDATES]
     if not candidates:
         return _link_not_understood(
             msg_id, page_url,
@@ -7129,9 +7268,24 @@ def _drop_pending_link(key):
 
 
 def handle_link_callback(action, rest, cb_id, msg_id):
-    """Buttons of the direct-file flow: link_pick:<key>:<tmdb_id>, link_cancel:<key>."""
+    """Buttons of the direct-file flow: link_pick:<key>:<tmdb_id>,
+    link_src:<key>:<index> (which file of a post) and link_cancel:<key>."""
     pieces = rest.split(":")
     key = pieces[0] if pieces else ""
+    if action == "link_src":
+        try:
+            index = int(pieces[1])
+        except (IndexError, ValueError):
+            tg_answer_callback(cb_id, "⚠️ Errore")
+            return
+        if key not in load_requests().get("pending_links", {}):
+            tg_answer_callback(cb_id, "⚠️ Richiesta scaduta")
+            return
+        tg_answer_callback(cb_id, "🔎 Guardo il file")
+        if msg_id:
+            tg_edit_message(msg_id, "🔎 Ok, guardo questo file e capisco che film è…")
+        download_queue.put({"type": "link_source", "key": key, "index": index, "msg_id": msg_id})
+        return
     if action == "link_cancel":
         tg_answer_callback(cb_id, "❌ Annullato")
         _drop_pending_link(key)
@@ -8528,7 +8682,7 @@ def process_callbacks(state, excludes):
 
             # /cerca callbacks: result pick, back-to-list, grab confirm, cancel.
             # data format: `cerca_<action>:<film_hash>[:<result_idx>]`.
-            if action in ("link_pick", "link_cancel"):
+            if action in ("link_pick", "link_src", "link_cancel"):
                 handle_link_callback(action, data.partition(":")[2], cb_id, msg_id)
                 continue
 
@@ -9903,6 +10057,9 @@ def _process_queue_job(job, state):
     elif job_type == "link_download":
         log.info(f"  Queue: link_download key={job['key']} tmdb_id={job['tmdb_id']}")
         do_link_download(job["key"], job["tmdb_id"], msg_id=job.get("msg_id"))
+    elif job_type == "link_source":
+        log.info(f"  Queue: link_source key={job['key']} index={job['index']}")
+        do_link_source(job["key"], job["index"], msg_id=job.get("msg_id"))
     elif job_type == "cleanup":
         msg_id = job.get("msg_id")
         log.info("  Queue: cleanup placeholders")

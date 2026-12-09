@@ -132,6 +132,8 @@ Paste a link in HAL's chat (no command needed) and HAL works out which film it i
 - **A page that names a film** (an X post, a review, an IMDb / Letterboxd / Wikipedia card) or a **torrent/magnet** → HAL finds the film on TMDb and opens the usual `/scarica` release list from Radarr.
 - **A video file** (direct `.mkv`/`.mp4` link, Dropbox or Google Drive share, an archive.org item) → HAL downloads it, remuxes it to MKV and installs it in the Radarr folder `/media/films/<Title (Year)>/`.
 
+An X post that links to a video file (Drive, Dropbox, direct link, archive.org) gets the file downloaded; if the post links to several files, HAL asks which one.
+
 If the film is unclear or several films fit, HAL asks with buttons and downloads nothing until you pick. You can add the title after the link to help it: `https://… Il sorpasso 1962`.
 
 ### Sub management
