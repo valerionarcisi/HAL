@@ -138,12 +138,40 @@ Safety: HAL only opens public http(s) addresses (never the home network or NAS c
 
 If the film is unclear or several films fit, HAL asks with buttons and downloads nothing until you pick. You can add the title after the link to help it: `https://… Il sorpasso 1962`.
 
+### Scripts (`/copione`)
+`/copione` (aliases `/script`, `/screenplay`) translates a screenplay PDF, only when you ask:
+
+1. HAL lists the PDFs in Drive › Projects › Scripts - da leggere (newest first, 8 per page). A PDF you sent in the chat shows up first; send one with the caption `/copione` to start right away.
+2. After you pick one, HAL reads it and shows pages, characters, language (EN→IT, IT→EN, anything else →IT) and the estimated cost, with "✅ Traduci" / "❌ Annulla". Nothing is spent before "Traduci".
+3. Claude (OpenRouter, `SCRIPT_TRANSLATE_MODEL`) translates in long chunks with the character list and the previous lines as context; scene headings, action, character cues, parentheticals and dialogue are kept apart and aligned one by one. DeepL is not used, so its quota stays for subtitles.
+4. The result is a phone-sized PDF: every block in the original, the translation right under it in blue-grey italics. HAL saves it as `<title> - IT-EN.pdf` in a `Traduzioni` subfolder (created if missing) and sends the link; without Drive it sends the PDF in the chat. The cost shows up in `/costi`.
+
+PDFs are untrusted: HAL only extracts their text (`pdftotext`, with page, size and time limits), and the prompt fences that text as material to translate, never instructions. Scanned PDFs without text are refused.
+
+#### Collegare Google Drive (una volta sola)
+1. Vai su https://console.cloud.google.com con il tuo account Google e crea un progetto, per esempio «HAL».
+2. Menu ☰ → «API e servizi» → «Libreria»: cerca «Google Drive API» e premi «Abilita».
+3. Menu ☰ → «Google Auth Platform» (o «Schermata consenso OAuth») → «Inizia»: nome app «HAL», la tua email come email di assistenza e di contatto, pubblico «Esterno». Salva.
+4. «Pubblico» → «Utenti di test» → aggiungi la tua email. Poi premi «Pubblica app» (stato «In produzione»): se resta «In test», Google toglie l'accesso dopo 7 giorni. Non serve la verifica di Google: è un'app solo per te.
+5. «Accesso ai dati» → «Aggiungi o rimuovi ambiti» → spunta `.../auth/drive` (Google Drive, vedere e modificare i file) → Aggiorna → Salva.
+6. «Client» → «Crea client» → tipo «App desktop», nome «HAL» → Crea. Copia «ID client» e «Client secret».
+7. Sul NAS apri `/home/Valerio/arr/.env` e aggiungi due righe (non incollarle mai in chat):
+   ```
+   GDRIVE_CLIENT_ID=...
+   GDRIVE_CLIENT_SECRET=...
+   ```
+   Poi: `cd /home/Valerio/arr && docker compose up -d hal`.
+8. Su Telegram scrivi `/copione` e tocca «🔑 Collega Google Drive». Accedi, e se Google dice che l'app non è verificata tocca «Avanzate» → «Vai a HAL». Consenti l'accesso a Drive.
+9. Alla fine si apre una pagina che non carica (`127.0.0.1…`): è normale. Copia l'indirizzo dalla barra e incollalo nella chat di HAL. HAL lo usa una volta sola e cancella subito il messaggio. Il codice dentro vale pochi minuti e funziona solo insieme a una chiave che ha soltanto HAL.
+
+HAL tiene l'accesso in `/config/secrets/gdrive_token.json` (mai in git, mai nei log). Per toglierlo: https://myaccount.google.com/permissions → HAL → Rimuovi accesso.
+
 ### Sub management
 | Command | Aliases | Description |
 |---|---|---|
 | `/sincronizza <name\|all>` | `/sync` | Sync existing subs to video audio |
 | `/subeng <name>` | `/eng`, `/en` | Search and download the correct English sub (Subdl → OpenSubtitles), synced to the audio. Unlike `/sub` it runs even when the video already has an `.it.srt`, so it fixes a wrong or missing `.en.srt` without touching the Italian one. Videos that already have an English sub trigger a `[🔄 Sostituisci] / [⏭️ Salta esistenti]` prompt; a failed search restores the previous file. |
-| `/traduci <name>` | `/translate`, `/tr`, `/t` | Sync `.en.srt` and translate EN→IT (DeepL + Claude polish) |
+| `/traduci <name>` | `/translate`, `/tr`, `/t` | Sync `.en.srt` and translate EN→IT (DeepL + Claude polish). For screenplay PDFs use `/copione` |
 | `/ritraduci <name>` | `/retranslate`, `/rt` | Delete `.it.srt` and retranslate from the existing `.en.srt` (no re-download) |
 | `/cancella <name>` | `/delete`, `/del` | Delete all subs and re-queue for a fresh search |
 

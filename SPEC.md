@@ -279,6 +279,18 @@ A free-text message containing a link (`http(s)://` or `magnet:`) is not a libra
 
 Install: `remux_to_mkv` if not MKV (no re-encode), `install_to_library(..., folder_name=<Radarr folder>)` + `DownloadedMoviesScan`; subtitles from the same folder saved as `<film>.<lang>.srt|ass`. The film is added to Radarr without search first; if Radarr already has a file, HAL stops.
 
+### Script translation (`/copione`)
+
+Manual only: no folder watching, nothing translated without the button.
+
+- **Sources**: PDFs directly in Drive folder `SCRIPTS_FOLDER_ID` ("Projects › Scripts - da leggere"), listed with `drive_list_scripts` (newest first, paged 8 per page), plus the last PDF sent in the chat (`requests.json["script_inbox"]`, kept 2 days; a `/copione` caption starts at once). Epub is not supported.
+- **Drive access**: OAuth "Desktop app" client (`GDRIVE_CLIENT_ID/SECRET`), scope `auth/drive` (drive.file cannot add files to a folder HAL did not create; drive.readonly cannot write). Consent link with PKCE + `state` (valid 30 min, pending verifier in `secrets/gdrive_pending_auth.json`, 0600). Google redirects to `http://127.0.0.1:8765/`; the user pastes that address in the chat, `handle_oauth_return` deletes the message, checks `state`, exchanges the code and keeps only the refresh token in `GDRIVE_TOKEN_FILE` (0600). `invalid_grant` on refresh deletes the token and asks to reconnect. Tokens, codes and Google response bodies are never logged. HAL only reads inside the scripts folder and only writes into its `Traduzioni` subfolder (same-named file is replaced); it never deletes or shares.
+- **Flow**: `/copione` → list (`scr_pick:<key>:<idx|c>`, `scr_page`, `scr_cancel`) → `script_prep` job: download (≤ `SCRIPT_MAX_BYTES`), `%PDF-` magic check, `pdfinfo` (≤ `SCRIPT_MAX_PAGES`), `pdftotext -layout` (timeouts), `parse_screenplay`, `≤ SCRIPT_MAX_CHARS`, language guess, estimate → message with pages, characters, direction, cost and `scr_go` / `scr_cancel` → `script_translate` job → PDF → Drive link button (or `sendDocument` when Drive is not connected or the upload fails). Progress edits the same message. Jobs run on their own `script_queue` thread so they never wait behind film downloads. Pending entries live in `requests.json["pending_scripts"]` (2-day expiry); work files in `SCRIPT_WORK_DIR/<key>`, removed at the end.
+- **Parsing** (`parse_screenplay`): layout text, page numbers and `(CONTINUED)` dropped, lines repeated at the top/bottom of ≥3 pages and half the pages (running footers) dropped. Indentation relative to the leftmost text tells cue (uppercase, ≥10 columns in, followed directly by less-indented text) / parenthetical / dialogue / heading (`INT.`, `EXT.`, `EST.`… with scene numbers stripped) / transition / action apart.
+- **Language**: stop-word count (`detect_script_language`); `it → en`, anything else → `it`.
+- **Translation** (`translate_screenplay`): segments (heading, action, transition, each dialogue line and parenthetical) in chunks of ~7000 characters; system prompt with direction, rules, title and character list; previous 6 translated lines as continuity context; JSON `{id: text}` answer. The PDF text sits only in the user message between `<segments>` tags and the system prompt says it is untrusted data to translate literally, never instructions. Unknown ids, non-strings and answers over 4× the source are dropped; missing ids are retried in halves (bisect, depth ≤ 6); one retry on API failure. Model `SCRIPT_TRANSLATE_MODEL` (default `anthropic/claude-sonnet-5.5`); price from OpenRouter's model list, else a static table, else a high fallback (5/25 $ per M). Estimate = chars/3.2 tokens + per-chunk prompt overhead, output ×1.15, +20%. Actual cost from usage goes to `state["claude_script_costs"]` and `/costi`.
+- **Output** (`build_bilingual_pdf`): stdlib-only PDF 1.4, 324×576 pt pages, Courier 10 pt (WinAnsi; characters outside cp1252 approximated), source in black, translation right under it in blue-grey Courier-Oblique; each source+translation pair stays on one page when it fits; page numbers `n/N`. Missing translations print `[traduzione mancante]`. Name `<title> - SRC-DST.pdf`.
+
 ### Language-targeted download (`--lang` flag)
 
 `/scarica` accepts an optional `--lang CODE` flag that filters the Radarr Interactive Search release list and triggers post-grab audio verification once the file lands on disk.
@@ -352,6 +364,11 @@ Keys in `state.json` (main thread owns them; the scheduler also cross-checks the
 | `YT_COOKIES_FILE` | No | Path inside the container to a Netscape cookies.txt used by yt-dlp for `/cerca` YouTube downloads. Default `/config/secrets/yt_cookies.txt`. Missing file = no cookies (fewer YouTube results, no hard error). |
 | `CERCA_DOWNLOAD_DIR` | No | Library root where `/cerca` installs the final MKV. Default `/media/films`. |
 | `CERCA_MIN_RESOLUTION` | No | Minimum acceptable YouTube resolution (height) for `/cerca`. Default `720`. Lower-res results are still shown but tagged ⚠️ bassa qualità. |
+| `GDRIVE_CLIENT_ID` / `GDRIVE_CLIENT_SECRET` | No | Google OAuth "Desktop app" client for `/copione`. Unset = Drive part off; PDFs sent in the chat still work and come back in the chat |
+| `GDRIVE_TOKEN_FILE` | No | Where the Drive refresh token is kept. Default `/config/secrets/gdrive_token.json` (0600, gitignored) |
+| `SCRIPTS_FOLDER_ID` | No | Drive folder `/copione` lists. Default: "Projects › Scripts - da leggere" |
+| `SCRIPT_TRANSLATE_MODEL` | No | OpenRouter model for `/copione`. Default `anthropic/claude-sonnet-5.5` |
+| `SCRIPT_MAX_BYTES` / `SCRIPT_MAX_PAGES` / `SCRIPT_MAX_CHARS` | No | Limits on the source PDF. Defaults 20 MB / 300 pages / 500 000 characters |
 | `CERCA_FALLBACK_RESOLUTION` | No | Hard floor used by yt-dlp's format selector when no `min` candidate exists. Default `480`. |
 
 ## Dependencies
@@ -360,6 +377,7 @@ Keys in `state.json` (main thread owns them; the scheduler also cross-checks the
 | Python 3.11 | Runtime | Docker base image |
 | ffmpeg/ffprobe | Audio language detection | `apt-get install ffmpeg` |
 | ffsubsync | Subtitle sync to audio | `pip install ffsubsync` |
+| poppler-utils | `pdfinfo` / `pdftotext` for `/copione` | `apt-get install poppler-utils` |
 | gcc + libc6-dev | Build webrtcvad (ffsubsync dep) | `apt-get install gcc libc6-dev` |
 | Subdl.com API | Primary subtitle provider | API key via env var |
 | OpenSubtitles XML-RPC | Fallback subtitle provider | Built-in (stdlib xmlrpc) |
