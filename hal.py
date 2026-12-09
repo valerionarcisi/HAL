@@ -31,6 +31,7 @@ import zipfile
 import io
 import html
 import html.parser
+import ipaddress
 import socket
 from datetime import timezone, tzinfo
 from xmlrpc.client import ServerProxy
@@ -6312,34 +6313,525 @@ def _render_cerca_download_error(msg_id, film_hash, label, source, raw_error):
 
 
 # =============================================================================
-# PASTED LINKS — a link in chat: find the film, then Radarr or a direct download
+# PASTED LINKS — a link in chat: find the film, then download it or ask Radarr
 # =============================================================================
 #
-# Two routes, chosen by what the link points at:
-#   - a page that only names the film (an X post, a review, an IMDb/Letterboxd
-#     card) or a torrent → TMDb match → the usual /scarica release list;
-#   - a video file (direct URL, Dropbox/Drive share, archive.org item) → the
-#     file is downloaded, remuxed to MKV and installed in the Radarr folder.
-# When the film is unclear or ambiguous HAL asks with buttons before
-# downloading anything.
+# Pipeline for every pasted link (or link inside an X post):
+#   1. expand short links (t.co, bit.ly, …), refuse anything that is not public
+#      http(s) — every request and every redirect goes through `safe_urlopen`;
+#   2. YouTube → yt-dlp metadata (film / short video / playlist);
+#      a known file service → its resolver lists the video files;
+#      any other page → direct file? video links on the page (one hop)?
+#      otherwise the page only names the film → TMDb → Radarr release list;
+#   3. before downloading: file name, content type, size and disk space are
+#      checked; anything odd is shown to Valerio with "Scarica" / "Annulla";
+#   4. the file lands in a quarantine folder, is size-capped while streaming,
+#      then checked (magic bytes, ffprobe video stream, duration) and only
+#      then remuxed (never re-encoded) into "<Title (Year)>" in the library.
+# Nothing downloaded is ever executed.
 
 _LINK_URL_RE = re.compile(r"(?:https?://|magnet:\?)[^\s<>\"']+", re.IGNORECASE)
 _LINK_TRAILING_PUNCT = ".,;:!?)]}>»\"'"
 _LINK_PAGE_MAX_BYTES = 2_000_000
 _LINK_LLM_TEXT_CHARS = 4000
 _LINK_MAX_CANDIDATES = 5
+_LINK_MAX_POST_LINKS = 6
+_LINK_MAX_PAGE_PROBES = 8
 _LINK_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
 _LINK_X_HOSTS = {"x.com", "twitter.com", "mobile.twitter.com", "mobile.x.com", "fxtwitter.com",
                  "vxtwitter.com", "fixupx.com"}
-_LINK_DIRECT_CONTENT_TYPES = ("video/", "application/x-matroska", "application/octet-stream",
-                              "binary/octet-stream", "application/force-download")
 _TMDB_LINK_RE = re.compile(r"themoviedb\.org/movie/(\d+)", re.IGNORECASE)
 _IMDB_LINK_RE = re.compile(r"imdb\.com/(?:[a-z]{2}/)?title/(tt\d{5,10})", re.IGNORECASE)
 _TITLE_WITH_YEAR_RE = re.compile(r"([^\n|•–—()\"“”«»]{2,80}?)\s*\(((?:19|20)\d{2})\)")
 
+LINK_MAX_DOWNLOAD_BYTES = int(float(os.environ.get("LINK_MAX_DOWNLOAD_GB", "40")) * 1024 ** 3)
+LINK_MIN_FILM_BYTES = 50 * 1024 ** 2
+LINK_MIN_FILM_SECONDS = 20 * 60
+LINK_DISK_MARGIN_BYTES = 2 * 1024 ** 3
+LINK_MAX_REDIRECTS = 5
+LINK_SUBTITLE_MAX_BYTES = 10 * 1024 ** 2
+YOUTUBE_FILM_MIN_SECONDS = 40 * 60
+
+_LINK_VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".m4v", ".mov")
+_LINK_SUB_EXTS = (".srt", ".ass")
+_LINK_ARCHIVE_EXTS = {"zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "iso", "img", "001"}
+_LINK_EXEC_EXTS = {"exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "cpl", "js", "jse", "vbs", "vbe",
+                   "wsf", "wsh", "hta", "ps1", "psm1", "apk", "dmg", "pkg", "app", "sh", "bash", "zsh", "run",
+                   "bin", "jar", "lnk", "reg", "dll", "so", "deb", "rpm", "appimage", "py", "pl", "php", "elf"}
+_LINK_EXEC_CONTENT_TYPES = ("application/x-msdownload", "application/x-msdos-program", "application/x-executable",
+                            "application/x-sh", "application/x-shellscript", "application/java-archive",
+                            "application/vnd.android.package-archive", "application/x-apple-diskimage",
+                            "application/x-msi", "application/javascript", "text/javascript")
+_LINK_ARCHIVE_CONTENT_TYPES = ("application/zip", "application/x-zip", "application/x-rar",
+                               "application/vnd.rar", "application/x-7z", "application/gzip",
+                               "application/x-tar", "application/x-iso9660-image")
+_LINK_GENERIC_BINARY_TYPES = ("application/octet-stream", "binary/octet-stream", "application/force-download",
+                              "application/download", "application/binary")
+
+# Docker service names on the NAS network: a link must never make HAL talk to them.
+_INTERNAL_HOSTNAMES = {"localhost", "radarr", "sonarr", "prowlarr", "transmission", "emby", "jellyfin",
+                       "jellyseerr", "flaresolverr", "dnscrypt-proxy", "hal", "bazarr", "radar", "watchtower",
+                       "hermes", "host.docker.internal", "gateway.docker.internal"}
+_INTERNAL_SUFFIXES = (".local", ".lan", ".internal", ".home", ".localdomain", ".home.arpa", ".arpa", ".corp")
+
+_SHORTENER_HOSTS = {"t.co", "bit.ly", "bitly.com", "j.mp", "tinyurl.com", "ow.ly", "buff.ly", "is.gd", "v.gd",
+                    "cutt.ly", "rebrand.ly", "shorturl.at", "we.tl", "goo.gl", "lnkd.in", "tiny.cc", "rb.gy",
+                    "s.id", "t.ly", "bl.ink", "dlvr.it", "trib.al", "fb.me", "shorturl.com", "rotf.lol",
+                    "surl.li", "linktr.ee/s"}
+
+# File hosts we recognise but cannot download from: Valerio gets the service name, not Radarr.
+_KNOWN_FILE_HOSTS = {
+    "1fichier.com": "1fichier", "rapidgator.net": "Rapidgator", "turbobit.net": "Turbobit",
+    "nitroflare.com": "Nitroflare", "krakenfiles.com": "KrakenFiles", "send.cm": "Send.cm",
+    "terabox.com": "TeraBox", "1024terabox.com": "TeraBox", "box.com": "Box", "app.box.com": "Box",
+    "icloud.com": "iCloud", "disk.yandex.com": "Yandex Disk", "disk.yandex.ru": "Yandex Disk",
+    "yadi.sk": "Yandex Disk", "filemoon.sx": "Filemoon", "streamtape.com": "Streamtape",
+    "doodstream.com": "DoodStream", "swisstransfer.com": "SwissTransfer", "transfernow.net": "TransferNow",
+    "fromsmash.com": "Smash", "uploadhaven.com": "UploadHaven", "workupload.com": "Workupload",
+    "ddownload.com": "DDownload", "katfile.com": "Katfile", "buzzheavier.com": "BuzzHeavier",
+    "qiwi.gg": "Qiwi", "files.fm": "Files.fm", "sendspace.com": "SendSpace", "4shared.com": "4shared",
+    "uptobox.com": "Uptobox", "userscloud.com": "UsersCloud", "filelions.com": "FileLions",
+    "upload.ee": "Upload.ee", "dropmefiles.com": "DropMeFiles", "filetransfer.io": "FileTransfer.io",
+    "jumpshare.com": "Jumpshare", "pcloud.link": "pCloud", "u.pcloud.link": "pCloud",
+    "e.pcloud.link": "pCloud", "drive.proton.me": "Proton Drive", "sync.com": "Sync.com",
+}
+
+
+class UnsafeLinkError(Exception):
+    """A link (or one of its redirects) points somewhere HAL must not go."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class LinkCheckError(Exception):
+    """A safety check failed: `check` is the check name (logs), `text` the
+    Italian explanation for Valerio."""
+
+    def __init__(self, check, text):
+        super().__init__(check)
+        self.check = check
+        self.text = text
+
+
+class ResolverError(Exception):
+    """A file service refused or does not have the file. `code` picks the
+    Italian explanation in `_RESOLVER_REASONS`."""
+
+    def __init__(self, code, service):
+        super().__init__(f"{service}: {code}")
+        self.code = code
+        self.service = service
+
+
+_RESOLVER_REASONS = {
+    "not_found": "il file non c'è più oppure il link è sbagliato.",
+    "private": "il file non è pubblico (serve «Chiunque abbia il link») o è protetto da password.",
+    "quota": "il servizio ha bloccato per oggi i download di questo file, perché l'hanno scaricato in troppi. "
+             "Di solito si sblocca entro 24 ore: rincollami il link domani.",
+    "expired": "il trasferimento è scaduto.",
+    "refused": "il servizio non mi dà il file.",
+    "no_video": "non ci trovo file video (o la cartella non è pubblica).",
+    "dropbox_folder": "è una cartella Dropbox: Dropbox me la darebbe come archivio zip, che per sicurezza non apro. "
+                      "Mandami il link del singolo file video.",
+    "mega_folder": "è una cartella MEGA: senza un account non posso vederne i file. Mandami il link del singolo file.",
+    "mega_tools": "manca lo strumento per MEGA (megatools) nel container di HAL.",
+}
+
+
+def _resolver_text(err):
+    return f"🔒 Non riesco a scaricare da <b>{html.escape(err.service)}</b>: {_RESOLVER_REASONS.get(err.code, _RESOLVER_REASONS['refused'])}"
+
+
+# --- network safety ----------------------------------------------------------
+
+_resolve_host = socket.getaddrinfo
+
+
+def _host_of(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def check_url_safe(url):
+    """Raise UnsafeLinkError unless `url` is public http(s): no internal Docker
+    names, no host resolving to a private, loopback, link-local or reserved
+    address. Called before every request and after every redirect."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise UnsafeLinkError("scheme")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise UnsafeLinkError("no_host")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is None and (host in _INTERNAL_HOSTNAMES or "." not in host or host.endswith(_INTERNAL_SUFFIXES)):
+        raise UnsafeLinkError("internal_name")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise UnsafeLinkError("bad_port")
+    if literal is not None:
+        addresses = [literal]
+    else:
+        try:
+            infos = _resolve_host(host, port, proto=socket.IPPROTO_TCP)
+        except socket.gaierror as e:
+            raise urllib.error.URLError(f"dns: {e}")
+        addresses = [ipaddress.ip_address(str(info[4][0]).split("%")[0]) for info in infos]
+    for ip in addresses:
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            raise UnsafeLinkError("private_address")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = LINK_MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_url_safe(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def safe_urlopen(req, timeout=20):
+    """urlopen for anything a link points at: checks the target and every
+    redirect (max LINK_MAX_REDIRECTS)."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else req
+    check_url_safe(url)
+    return urllib.request.build_opener(_SafeRedirectHandler).open(req, timeout=timeout)
+
+
+def _link_request(url, extra_headers=None, data=None, method=None):
+    return urllib.request.Request(url, data=data, method=method, headers={
+        "User-Agent": _LINK_USER_AGENT,
+        "Accept-Language": "it-IT,it;q=0.9,en;q=0.8",
+        **(extra_headers or {}),
+    })
+
+
+def _fetch_json(url, opener=None, data=None, headers=None, method=None, timeout=20):
+    opener = opener or safe_urlopen
+    body = json.dumps(data).encode("utf-8") if data is not None else None
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    if body is not None:
+        hdrs["Content-Type"] = "application/json"
+    with opener(_link_request(url, hdrs, data=body, method=method), timeout=timeout) as resp:
+        return json.loads(resp.read(_LINK_PAGE_MAX_BYTES).decode("utf-8", errors="replace"))
+
+
+def _fetch_text(url, opener=None, timeout=20):
+    opener = opener or safe_urlopen
+    with opener(_link_request(url), timeout=timeout) as resp:
+        return resp.read(_LINK_PAGE_MAX_BYTES).decode("utf-8", errors="replace")
+
+
+_TCO_REFRESH_RE = re.compile(r"""url=([^"'>\s]+)""", re.IGNORECASE)
+
+
+def _first_redirect(url, opener=None):
+    """Where a short link points, read from its first redirect only (the target
+    may be a multi-GB file we must not start downloading)."""
+    check_url_safe(url)
+    opener = opener or urllib.request.build_opener(_NoRedirect).open
+    req = urllib.request.Request(url, headers={"User-Agent": "HAL/1.0"})
+    try:
+        with opener(req, timeout=15) as resp:
+            body = resp.read(20000).decode("utf-8", errors="replace")
+        m = _TCO_REFRESH_RE.search(body)
+        return html.unescape(m.group(1)) if m else url
+    except urllib.error.HTTPError as e:
+        location = e.headers.get("Location") if e.headers else None
+        return urllib.parse.urljoin(url, location) if location else url
+
+
+def resolve_short_link(url, opener=None):
+    """Expand t.co, bit.ly & co. hop by hop (max LINK_MAX_REDIRECTS), checking
+    every target. Other links come back unchanged; network failures return the
+    last known URL. Raises UnsafeLinkError for internal targets."""
+    for _ in range(LINK_MAX_REDIRECTS):
+        if _host_of(url) not in _SHORTENER_HOSTS:
+            return url
+        try:
+            nxt = _first_redirect(url, opener=opener)
+        except UnsafeLinkError:
+            raise
+        except Exception as e:
+            log.warning(f"  link: cannot expand short link host={_host_of(url)}: {e}")
+            return url
+        if nxt == url:
+            return url
+        if nxt.lower().startswith(("http://", "https://")):
+            check_url_safe(nxt)
+        url = nxt
+    return url
+
+
+# --- file names, content types, sizes ----------------------------------------
+
+def clean_file_name(name):
+    """Last path component without traversal, control characters or leading dots."""
+    if not name:
+        return None
+    name = urllib.parse.unquote(str(name)).replace("\\", "/").split("/")[-1]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip().lstrip(".").strip()
+    return name[:200] or None
+
+
+def file_name_kind(name):
+    """'video' | 'subtitle' | 'archive' | 'executable' | 'other' | None (no name).
+    A double extension hiding a program (film.mkv.exe, film.exe.mkv) is 'executable'."""
+    name = clean_file_name(name)
+    if not name:
+        return None
+    parts = name.lower().split(".")
+    ext = parts[-1] if len(parts) > 1 else ""
+    second = parts[-2] if len(parts) > 2 else ""
+    if ext in _LINK_EXEC_EXTS or second in _LINK_EXEC_EXTS:
+        return "executable"
+    if ext in _LINK_ARCHIVE_EXTS or re.fullmatch(r"r\d\d|part\d+", ext or "x"):
+        return "archive"
+    if "." + ext in _LINK_VIDEO_EXTS:
+        return "video"
+    if "." + ext in _LINK_SUB_EXTS:
+        return "subtitle"
+    return "other"
+
+
+def _free_bytes(path):
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def review_file(fc, free_bytes=None):
+    """Checks before any byte of the film is downloaded. Returns
+    (verdict, problems): verdict 'ok' | 'confirm' | 'reject'; problems is a list
+    of (check, Italian text, severity)."""
+    problems = []
+    name = fc.get("name")
+    kind = file_name_kind(name)
+    is_youtube = fc.get("method") == "youtube"
+    if not is_youtube and kind is not None and kind != "video":
+        text = {
+            "archive": "è un archivio compresso (zip/rar/7z): per ora non lo apro, perché dentro potrebbe esserci di tutto. Mandami il file video.",
+            "executable": "il nome del file nasconde un programma o uno script (estensione pericolosa): non lo scarico.",
+            "subtitle": "è solo un file di sottotitoli, non il film.",
+        }.get(kind, f"non è un file video (accetto {', '.join(e[1:] for e in _LINK_VIDEO_EXTS)}).")
+        problems.append(("file_name", text, "reject"))
+
+    ct = (fc.get("content_type") or "").split(";")[0].strip().lower()
+    if not is_youtube and fc.get("method") != "mega":
+        if ct.startswith("text/html") or ct.startswith("application/xhtml"):
+            problems.append(("content_type", "il link risponde con una pagina web, non con un file.", "reject"))
+        elif ct.startswith(_LINK_EXEC_CONTENT_TYPES):
+            problems.append(("content_type", "il server dice che è un programma eseguibile.", "reject"))
+        elif ct.startswith(_LINK_ARCHIVE_CONTENT_TYPES):
+            problems.append(("content_type", "il server dice che è un archivio compresso: per ora non lo apro.", "reject"))
+        elif ct.startswith(("video/", "application/x-matroska", "application/mp4")):
+            pass
+        elif ct.startswith(_LINK_GENERIC_BINARY_TYPES):
+            if kind != "video":
+                problems.append(("content_type", "il server non dice che tipo di file è.", "confirm"))
+        elif ct:
+            problems.append(("content_type", f"tipo di file insolito ({html.escape(ct)}).", "confirm"))
+        else:
+            problems.append(("content_type", "il server non dice che tipo di file è.", "confirm"))
+
+    size = fc.get("size")
+    if not is_youtube:
+        if size is None:
+            problems.append(("size", "non so quanto è grande.", "confirm"))
+        elif size > LINK_MAX_DOWNLOAD_BYTES:
+            problems.append(("size", f"è troppo grande ({_human_size(size)}, il massimo è "
+                                     f"{_human_size(LINK_MAX_DOWNLOAD_BYTES)}).", "reject"))
+        elif size < LINK_MIN_FILM_BYTES:
+            problems.append(("size", f"è piccolo per un film ({_human_size(size)}).", "confirm"))
+
+    free = free_bytes if free_bytes is not None else _free_bytes(CERCA_DOWNLOAD_DIR)
+    if free is not None and size:
+        needs_remux = not (name or "").lower().endswith(".mkv")
+        needed = size * (2 if needs_remux else 1) + LINK_DISK_MARGIN_BYTES
+        if free < needed:
+            problems.append(("disk", f"sul NAS non c'è abbastanza spazio (liberi {_human_size(free)}, "
+                                     f"servono {_human_size(needed)}).", "reject"))
+
+    if fc.get("fallback"):
+        problems.append(("service", f"il sito {html.escape(fc.get('service') or '?')} non è tra quelli che conosco.",
+                         "confirm"))
+
+    verdict = "ok"
+    if any(p[2] == "confirm" for p in problems):
+        verdict = "confirm"
+    if any(p[2] == "reject" for p in problems):
+        verdict = "reject"
+    log.info(f"  link: review host={fc.get('host')} size={size} type={ct or '-'} name_kind={kind} "
+             f"checks={','.join(p[0] + ':' + p[2] for p in problems) or 'ok'} verdict={verdict}")
+    return verdict, problems
+
+
+_MAGIC_CHECKS = (
+    ("matroska", lambda h: h[:4] == b"\x1a\x45\xdf\xa3"),
+    ("mp4", lambda h: h[4:8] == b"ftyp"),
+    ("avi", lambda h: h[:4] == b"RIFF" and h[8:12] == b"AVI "),
+)
+
+
+def detect_video_magic(path):
+    """'matroska' | 'mp4' | 'avi' from the first bytes, or None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+    except OSError:
+        return None
+    for label, test in _MAGIC_CHECKS:
+        if test(head):
+            return label
+    return None
+
+
+def probe_media(path, runner=None):
+    """ffprobe summary: {'has_video': bool, 'duration': seconds or None}."""
+    import subprocess
+    runner = runner or subprocess.run
+    cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type",
+           "-of", "json", path]
+    try:
+        proc = runner(cmd, capture_output=True, text=True, timeout=180)
+    except Exception as e:
+        log.warning(f"  link: ffprobe failed: {e}")
+        return {"has_video": False, "duration": None}
+    if proc.returncode != 0:
+        return {"has_video": False, "duration": None}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        return {"has_video": False, "duration": None}
+    has_video = any(s.get("codec_type") == "video" for s in data.get("streams") or [])
+    try:
+        duration = float((data.get("format") or {}).get("duration"))
+    except (TypeError, ValueError):
+        duration = None
+    return {"has_video": has_video, "duration": duration}
+
+
+def probe_link(url, opener=None, timeout=20, read_page=True, first_byte_only=False, headers=None):
+    """Open `url` and look at what comes back without downloading a video.
+    Returns {kind: 'direct'|'page', final_url, filename, size, content_type, html}.
+    `first_byte_only` asks for one byte (Range) so that looking at a file does
+    not count as a download (Drive limits those); the size then comes from
+    Content-Range. Raises on network errors and UnsafeLinkError."""
+    opener = opener or safe_urlopen
+    extra = dict(headers or {})
+    if first_byte_only:
+        extra["Range"] = "bytes=0-0"
+    with opener(_link_request(url, extra), timeout=timeout) as resp:
+        hdrs = resp.headers
+        content_type = (hdrs.get("Content-Type") or "").lower()
+        final_url = resp.geturl() if hasattr(resp, "geturl") else url
+        filename = clean_file_name(_filename_from_content_disposition(hdrs.get("Content-Disposition")))
+        if not filename:
+            filename = clean_file_name(os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(final_url).path)))
+        size_raw = hdrs.get("Content-Length")
+        size = int(size_raw) if size_raw and str(size_raw).isdigit() else None
+        total = re.search(r"/(\d+)\s*$", hdrs.get("Content-Range") or "")
+        if total:
+            size = int(total.group(1))
+        is_file = content_type.startswith(("video/", "application/x-matroska")) or (
+            content_type.startswith(_LINK_GENERIC_BINARY_TYPES) and file_name_kind(filename) == "video")
+        if is_file:
+            return {"kind": "direct", "final_url": final_url, "filename": filename, "size": size,
+                    "content_type": content_type, "html": None}
+        page = None
+        if read_page and not content_type.startswith(_LINK_GENERIC_BINARY_TYPES):
+            raw = resp.read(_LINK_PAGE_MAX_BYTES)
+            m = re.search(r"charset=([\w-]+)", content_type)
+            try:
+                page = raw.decode(m.group(1) if m else "utf-8", errors="replace")
+            except LookupError:
+                page = raw.decode("utf-8", errors="replace")
+        return {"kind": "page", "final_url": final_url, "filename": filename, "size": size,
+                "content_type": content_type, "html": page}
+
+
+def stream_download(url, dest_path, max_bytes, headers=None, progress_cb=None, opener=None,
+                    sleep_fn=None, chunk_size=1024 * 1024):
+    """Stream `url` to `dest_path` (quarantine), never more than `max_bytes`.
+    Transient errors are retried like archive.org downloads. Raises
+    LinkCheckError when the server sends a web page or too many bytes."""
+    opener = opener or safe_urlopen
+    sleep_fn = sleep_fn or time.sleep
+    attempts = len(_ARCHIVE_RETRY_BACKOFFS) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            with opener(_link_request(url, headers), timeout=60) as resp:
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if ct.startswith(("text/html", "application/xhtml")):
+                    head = resp.read(4000).decode("utf-8", errors="replace")
+                    if _is_drive_quota_page(head):
+                        raise ResolverError("quota", "Google Drive")
+                    raise LinkCheckError("content_type", "invece del file è arrivata una pagina web.")
+                total_raw = resp.headers.get("Content-Length")
+                total = int(total_raw) if total_raw and str(total_raw).isdigit() else None
+                if total and total > max_bytes:
+                    raise LinkCheckError("size", f"il server annuncia {_human_size(total)}, più del previsto.")
+                downloaded = 0
+                with open(dest_path, "wb") as out:
+                    while True:
+                        chunk = resp.read(chunk_size)
+                        if not chunk:
+                            break
+                        downloaded += len(chunk)
+                        if downloaded > max_bytes:
+                            raise LinkCheckError("size", "il file sta arrivando più grande del dichiarato: ho interrotto.")
+                        out.write(chunk)
+                        if progress_cb:
+                            try:
+                                progress_cb(downloaded, total)
+                            except Exception:
+                                pass
+            return dest_path
+        except (LinkCheckError, ResolverError, UnsafeLinkError):
+            _remove_quietly(dest_path)
+            raise
+        except Exception as e:
+            _remove_quietly(dest_path)
+            if attempt < attempts and _is_retryable_archive_error(e):
+                log.warning(f"  link: download error (attempt {attempt}/{attempts}): {e}")
+                sleep_fn(_ARCHIVE_RETRY_BACKOFFS[attempt - 1])
+                continue
+            raise CercaDownloadError(f"download failed: {e}") from e
+    raise CercaDownloadError("download failed")
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _file(service, name=None, url=None, size=None, content_type=None, method="http", refresh=None,
+          headers=None, ref=None, subtitles=None, fallback=False, **extra):
+    """A downloadable file candidate, as every resolver returns it."""
+    fc = {"service": service, "name": clean_file_name(name), "url": url, "size": size,
+          "content_type": content_type, "method": method, "refresh": refresh, "headers": headers or {},
+          "ref": ref, "subtitles": subtitles or [], "fallback": fallback,
+          "host": _host_of(url or ref or "") or None}
+    fc.update(extra)
+    return fc
 
 def extract_link(text):
     """Return (url, rest_of_text) for the first link in `text`, or (None, text).
@@ -6355,149 +6847,6 @@ def extract_link(text):
     return url, rest
 
 
-def normalize_download_url(url):
-    """Turn share links of common file hosts into their direct-download form.
-    Dropbox: dl=0 → dl=1. Google Drive: /file/d/<id>/view → usercontent download."""
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if host.endswith("dropbox.com"):
-        query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
-        query["dl"] = "1"
-        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query)))
-    if host in ("drive.google.com", "docs.google.com"):
-        m = re.search(r"/file/d/([\w-]+)", parsed.path)
-        file_id = m.group(1) if m else dict(urllib.parse.parse_qsl(parsed.query)).get("id")
-        if file_id:
-            return ("https://drive.usercontent.google.com/download?"
-                    + urllib.parse.urlencode({"id": file_id, "export": "download", "confirm": "t"}))
-    return url
-
-
-_DRIVE_HOSTS = ("drive.google.com", "docs.google.com", "drive.usercontent.google.com")
-_DRIVE_FOLDER_RE = re.compile(r"/drive/(?:u/\d+/)?folders/([\w-]+)")
-_DRIVE_FILE_RE = re.compile(r"/file/d/([\w-]+)")
-_DRIVE_ENTRY_RE = re.compile(r'id="entry-([\w-]+)".*?flip-entry-title">([^<]+)<', re.DOTALL)
-_DRIVE_FORM_RE = re.compile(r'<form[^>]*id="download-form"[^>]*action="([^"]+)"', re.IGNORECASE)
-_DRIVE_INPUT_RE = re.compile(r'<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"', re.IGNORECASE)
-_SUBTITLE_EXTS = (".srt",)
-
-
-def _drive_host(url):
-    return (urllib.parse.urlparse(url).hostname or "").lower() in _DRIVE_HOSTS
-
-
-def drive_folder_id(url):
-    """Folder id of a Google Drive folder link, or None."""
-    if not _drive_host(url):
-        return None
-    m = _DRIVE_FOLDER_RE.search(urllib.parse.urlparse(url).path)
-    return m.group(1) if m else None
-
-
-def drive_file_id(url):
-    """File id of a Google Drive file link (/file/d/<id>, ?id=<id>), or None."""
-    if not _drive_host(url) or drive_folder_id(url):
-        return None
-    parsed = urllib.parse.urlparse(url)
-    m = _DRIVE_FILE_RE.search(parsed.path)
-    if m:
-        return m.group(1)
-    return dict(urllib.parse.parse_qsl(parsed.query)).get("id")
-
-
-def list_drive_folder(folder_id, opener=None):
-    """Files of a public Drive folder, read from its embeddable view (no login,
-    no API key). Returns [{id, name}]. Raises on network errors."""
-    opener = opener or urllib.request.urlopen
-    url = "https://drive.google.com/embeddedfolderview?" + urllib.parse.urlencode({"id": folder_id})
-    with opener(_link_request(url), timeout=20) as resp:
-        page = resp.read(_LINK_PAGE_MAX_BYTES).decode("utf-8", errors="replace")
-    return [{"id": fid, "name": html.unescape(name).strip()} for fid, name in _DRIVE_ENTRY_RE.findall(page)]
-
-
-def resolve_drive_download(file_id, prober=None):
-    """Probe dict (as probe_link) for the real download of a Drive file. Big
-    files first answer with a "can't scan for viruses" page whose form carries
-    a one-time `uuid`; we submit that form. Call it right before downloading,
-    since the uuid expires. Raises CercaDownloadError if Drive keeps answering
-    with a page (private file, quota exceeded)."""
-    prober = prober or (lambda u, read_page=True: probe_link(u, read_page=read_page, first_byte_only=True))
-    url = "https://drive.usercontent.google.com/download?" + urllib.parse.urlencode(
-        {"id": file_id, "export": "download"})
-    probe = prober(url)
-    if probe["kind"] == "direct":
-        return probe
-    page = probe.get("html") or ""
-    form = _DRIVE_FORM_RE.search(page)
-    if form:
-        fields = dict(_DRIVE_INPUT_RE.findall(page))
-        confirmed = html.unescape(form.group(1)) + "?" + urllib.parse.urlencode(fields)
-        probe = prober(confirmed)
-        if probe["kind"] == "direct":
-            return probe
-        page = probe.get("html") or ""
-    if _is_drive_quota_page(page):
-        raise CercaDownloadError(_DRIVE_QUOTA_ERROR)
-    raise CercaDownloadError("Google Drive did not hand over the file (private link?)")
-
-
-_DRIVE_QUOTA_ERROR = "drive_quota_exceeded"
-
-
-def _drive_refusal_text(error):
-    if error == _DRIVE_QUOTA_ERROR:
-        return ("🔒 Google Drive ha bloccato per oggi i download di questo file: è un limite di Google "
-                "quando un file viene scaricato da troppe persone.\n"
-                "👉 Di solito si sblocca entro 24 ore: rincollami il link domani.")
-    return ("🔒 Google Drive non mi dà il file: forse non è condiviso con «Chiunque abbia il link».\n"
-            "👉 Chiedi un link pubblico, o scrivimi il titolo con /scarica.")
-
-
-def _is_drive_quota_page(text):
-    """Drive's 'Quota exceeded' page: too many downloads of this file today."""
-    title = re.search(r"<title>([^<]*)</title>", text or "", re.IGNORECASE)
-    return bool(title and re.search(r"quota", title.group(1), re.IGNORECASE))
-
-
-def _subtitle_lang(name, content_path=None):
-    """'it' / 'en' / other 2-letter code for a subtitle file, from its name, else its text."""
-    tokens = re.split(r"[\W_]+", os.path.splitext(name.lower())[0])
-    for code, words in (("it", ("it", "ita", "italian", "italiano")), ("en", ("en", "eng", "english"))):
-        if any(t in words for t in tokens[1:] or tokens):
-            return code
-    if content_path:
-        detected = detect_language_from_srt(content_path)
-        if detected != "unknown":
-            return detected
-    return "und"
-
-
-def classify_link(url):
-    """Classify a link by its shape alone (no network): 'torrent', 'archive',
-    'x', 'direct' (path ends in a video extension) or 'page' (to be probed)."""
-    lower = url.lower()
-    if lower.startswith("magnet:"):
-        return "torrent"
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
-    path = urllib.parse.unquote(parsed.path or "").lower()
-    if path.endswith(".torrent"):
-        return "torrent"
-    if host == "archive.org" and re.match(r"^/details/[^/]+", path):
-        return "archive"
-    if host in _LINK_X_HOSTS and "/status" in path:
-        return "x"
-    if drive_folder_id(url):
-        return "drive_folder"
-    if drive_file_id(url):
-        return "drive_file"
-    if path.endswith(_CERCA_VIDEO_EXTS):
-        return "direct"
-    return "page"
-
-
 def _filename_from_content_disposition(value):
     if not value:
         return None
@@ -6506,126 +6855,6 @@ def _filename_from_content_disposition(value):
         return urllib.parse.unquote(m.group(1).strip().strip('"'))
     m = re.search(r'filename\s*=\s*"?([^";]+)"?', value, re.IGNORECASE)
     return m.group(1).strip() if m else None
-
-
-def _link_request(url, extra_headers=None):
-    return urllib.request.Request(url, headers={
-        "User-Agent": _LINK_USER_AGENT,
-        "Accept-Language": "it-IT,it;q=0.9,en;q=0.8",
-        **(extra_headers or {}),
-    })
-
-
-def probe_link(url, opener=None, timeout=20, read_page=True, first_byte_only=False):
-    """Open `url` and look at what comes back without downloading a video.
-    Returns {kind: 'direct'|'page', final_url, filename, size, html}. `html` is
-    the decoded page (capped) for pages, None for files or when `read_page` is
-    False. `first_byte_only` asks for one byte (Range) so that looking at a file
-    does not count as downloading it (Drive limits downloads per file); the
-    size then comes from Content-Range. Raises on network errors."""
-    opener = opener or urllib.request.urlopen
-    extra = {"Range": "bytes=0-0"} if first_byte_only else None
-    with opener(_link_request(url, extra), timeout=timeout) as resp:
-        headers = resp.headers
-        content_type = (headers.get("Content-Type") or "").lower()
-        final_url = resp.geturl() if hasattr(resp, "geturl") else url
-        filename = _filename_from_content_disposition(headers.get("Content-Disposition"))
-        if not filename:
-            filename = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(final_url).path)) or None
-        size_raw = headers.get("Content-Length")
-        size = int(size_raw) if size_raw and str(size_raw).isdigit() else None
-        total = re.search(r"/(\d+)\s*$", headers.get("Content-Range") or "")
-        if total:
-            size = int(total.group(1))
-        looks_like_video_name = bool(filename and filename.lower().endswith(_CERCA_VIDEO_EXTS))
-        is_file = content_type.startswith(_LINK_DIRECT_CONTENT_TYPES) and (
-            content_type.startswith(("video/", "application/x-matroska")) or looks_like_video_name)
-        if is_file:
-            return {"kind": "direct", "final_url": final_url, "filename": filename, "size": size, "html": None}
-        if not read_page:
-            return {"kind": "page", "final_url": final_url, "filename": None, "size": None, "html": None}
-        raw = resp.read(_LINK_PAGE_MAX_BYTES)
-        charset = "utf-8"
-        m = re.search(r"charset=([\w-]+)", content_type)
-        if m:
-            charset = m.group(1)
-        try:
-            page = raw.decode(charset, errors="replace")
-        except LookupError:
-            page = raw.decode("utf-8", errors="replace")
-        return {"kind": "page", "final_url": final_url, "filename": None, "size": None, "html": page}
-
-
-class _PageTextParser(html.parser.HTMLParser):
-    """Collect what a page says about itself: <title>, meta tags, JSON-LD
-    blocks, link targets and the visible text."""
-
-    _SKIP = {"script", "style", "noscript", "svg", "template"}
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.title = ""
-        self.meta = {}
-        self.json_ld = []
-        self.hrefs = []
-        self.text_parts = []
-        self._stack = []
-        self._in_json_ld = False
-        self._json_buf = []
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "meta":
-            key = (attrs.get("property") or attrs.get("name") or "").lower()
-            if key and attrs.get("content"):
-                self.meta.setdefault(key, attrs["content"].strip())
-            return
-        if tag == "a" and attrs.get("href"):
-            self.hrefs.append(attrs["href"])
-        if tag == "script" and (attrs.get("type") or "").lower() == "application/ld+json":
-            self._in_json_ld = True
-            self._json_buf = []
-        if tag in ("br", "img", "input", "link", "hr"):
-            return
-        self._stack.append(tag)
-
-    def handle_endtag(self, tag):
-        if tag == "script" and self._in_json_ld:
-            self.json_ld.append("".join(self._json_buf))
-            self._in_json_ld = False
-        while self._stack:
-            if self._stack.pop() == tag:
-                break
-
-    def handle_data(self, data):
-        if self._in_json_ld:
-            self._json_buf.append(data)
-            return
-        if any(t in self._SKIP for t in self._stack):
-            return
-        if self._stack and self._stack[-1] == "title":
-            self.title += data
-            return
-        cleaned = data.strip()
-        if cleaned:
-            self.text_parts.append(cleaned)
-
-
-def parse_page(page_html):
-    """Return {title, meta, json_ld, hrefs, text} for an HTML document."""
-    parser = _PageTextParser()
-    try:
-        parser.feed(page_html or "")
-        parser.close()
-    except Exception as e:
-        log.debug(f"  link: html parse error: {e}")
-    return {
-        "title": re.sub(r"\s+", " ", parser.title).strip(),
-        "meta": parser.meta,
-        "json_ld": parser.json_ld,
-        "hrefs": parser.hrefs,
-        "text": re.sub(r"\s+", " ", " ".join(parser.text_parts)).strip(),
-    }
 
 
 def _movies_from_json_ld(blocks):
@@ -6757,108 +6986,6 @@ def fetch_x_post(url, opener=None):
     page = parse_page(data.get("html") or "")
     links = [h for h in dict.fromkeys(page["hrefs"]) if h.lower().startswith(("http://", "https://"))]
     return {"text": page["text"], "links": links}
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_TCO_REFRESH_RE = re.compile(r"""url=([^"'>\s]+)""", re.IGNORECASE)
-
-
-def resolve_short_link(url, opener=None):
-    """Where a t.co link points, read from its first redirect only (the target
-    may be a multi-GB file we must not start downloading). Other links and
-    failures come back unchanged."""
-    if (urllib.parse.urlparse(url).hostname or "").lower() != "t.co":
-        return url
-    opener = opener or urllib.request.build_opener(_NoRedirect).open
-    req = urllib.request.Request(url, headers={"User-Agent": "HAL/1.0"})
-    try:
-        with opener(req, timeout=15) as resp:
-            body = resp.read(20000).decode("utf-8", errors="replace")
-        m = _TCO_REFRESH_RE.search(body)
-        return html.unescape(m.group(1)) if m else url
-    except urllib.error.HTTPError as e:
-        location = e.headers.get("Location") if e.headers else None
-        return location or url
-    except Exception as e:
-        log.warning(f"  link: cannot expand t.co link: {e}")
-        return url
-
-
-_LINK_MAX_POST_LINKS = 6
-
-
-def find_download_sources(links, resolver=None, prober=None):
-    """Among the links of a post, the ones that lead to a video file:
-    archive.org items, direct video URLs, Dropbox/Drive shares or any link
-    that answers with a video. Returns [{url, kind: 'archive'|'direct', probe}]."""
-    resolver = resolver or resolve_short_link
-    prober = prober or probe_link
-    sources = []
-    seen = set()
-    for link in links[:_LINK_MAX_POST_LINKS]:
-        target = resolver(link)
-        host = (urllib.parse.urlparse(target).hostname or "").lower()
-        if host.startswith("www."):
-            host = host[4:]
-        if target in seen or host in _LINK_X_HOSTS or host == "pic.twitter.com" or host == "t.co":
-            continue
-        seen.add(target)
-        kind = classify_link(target)
-        if kind == "archive":
-            sources.append({"url": target, "kind": "archive", "probe": None})
-            continue
-        if kind == "drive_file":
-            sources.append({"url": target, "kind": "drive", "drive_id": drive_file_id(target),
-                            "name": None, "subtitles": []})
-            continue
-        if kind == "drive_folder":
-            sources.extend(drive_folder_sources(target))
-            continue
-        if kind not in ("direct", "page"):
-            continue
-        download_url = normalize_download_url(target)
-        try:
-            probe = prober(download_url, read_page=False)
-        except Exception as e:
-            log.info(f"  link: post link not reachable ({host}): {e}")
-            probe = None
-        if kind == "direct" or (probe and probe["kind"] == "direct"):
-            probe = probe or {"kind": "page", "final_url": download_url, "filename": None, "size": None, "html": None}
-            sources.append({"url": target, "kind": "direct", "probe": probe})
-    log.info(f"  link: post links={len(links)} downloadable={len(sources)}")
-    return sources
-
-
-def drive_folder_sources(url, lister=None):
-    """Video files of a public Drive folder as download sources; .srt files in
-    the folder ride along as `subtitles`. [] when the folder can't be read."""
-    lister = lister or list_drive_folder
-    try:
-        files = lister(drive_folder_id(url))
-    except Exception as e:
-        log.info(f"  link: Drive folder not readable: {e}")
-        return []
-    subtitles = [f for f in files if f["name"].lower().endswith(_SUBTITLE_EXTS)]
-    videos = [f for f in files if f["name"].lower().endswith(_CERCA_VIDEO_EXTS)]
-    log.info(f"  link: Drive folder files={len(files)} videos={len(videos)} subtitles={len(subtitles)}")
-    return [{"url": f"https://drive.google.com/file/d/{f['id']}/view", "kind": "drive", "drive_id": f["id"],
-             "name": f["name"], "subtitles": subtitles} for f in videos]
-
-
-def _source_label(src):
-    if src["kind"] == "drive":
-        return f"🎞 {src.get('name') or src['drive_id']} — Google Drive"
-    if src["kind"] == "archive":
-        return "📦 archive.org: " + urllib.parse.unquote(urllib.parse.urlparse(src["url"]).path).split("/")[2]
-    probe = src.get("probe") or {}
-    name = probe.get("filename") or os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(src["url"]).path))
-    host = (urllib.parse.urlparse(src["url"]).hostname or "").removeprefix("www.")
-    size = f" ({_human_size(probe['size'])})" if probe.get("size") else ""
-    return f"🎞 {name or host}{size} — {host}"
 
 
 def tmdb_movie_by_id(tmdb_id, opener=None):
@@ -7007,7 +7134,7 @@ def identify_film_in_filename(filename):
 
 def _archive_item(identifier, opener=None):
     """archive.org metadata → {title, year, file_name, size} for the best video file, or None."""
-    opener = opener or urllib.request.urlopen
+    opener = opener or safe_urlopen
     try:
         with opener(_archive_metadata_url(identifier), timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -7062,130 +7189,6 @@ def _candidate_rows(candidates, callback_prefix, key):
     return rows
 
 
-def handle_pasted_link(text):
-    """Main thread: a chat message containing a link. Queues the slow work and
-    returns True; returns False when there is no link (caller falls back to
-    the library search)."""
-    url, _ = extract_link(text)
-    if not url:
-        return False
-    pos = queue_position()
-    result = tg_send("🔗 Guardo il link e cerco di capire di che film si tratta…"
-                     + (f"\n⏳ Posizione {pos + 1}" if pos > 0 else ""))
-    msg_id = result["result"]["message_id"] if result and result.get("ok") else None
-    download_queue.put({"type": "link", "text": text, "msg_id": msg_id})
-    return True
-
-
-def do_link(text, progress_msg_id=None):
-    """Queue worker: understand the pasted link and route it."""
-    url, extra = extract_link(text)
-    if not url:
-        return
-    if not TMDB_API_KEY:
-        _edit_or_send(progress_msg_id, "❌ Manca TMDB_API_KEY: senza non riesco a riconoscere il film.")
-        return
-    user_hints = parse_user_hint(extra)
-
-    kind = classify_link(url)
-    log.info(f"  link: kind={kind} host={urllib.parse.urlparse(url).hostname} hint={'yes' if extra else 'no'}")
-    try:
-        if kind == "torrent":
-            return _link_route_torrent(url, user_hints, progress_msg_id)
-        if kind == "archive":
-            return _link_route_archive(url, user_hints, progress_msg_id)
-        if kind == "x":
-            return _link_route_x_post(url, user_hints, progress_msg_id)
-        if kind == "drive_folder":
-            sources = drive_folder_sources(url)
-            if not sources:
-                return _edit_or_send(
-                    progress_msg_id,
-                    "📁 Nella cartella Drive non trovo video da scaricare (o non è pubblica).\n"
-                    "👉 Controlla che sia condivisa con «Chiunque abbia il link».")
-            return _offer_download_sources(url, sources, "", user_hints, progress_msg_id,
-                                           intro="📁 Nella cartella Drive")
-        if kind == "drive_file":
-            src = {"url": url, "kind": "drive", "drive_id": drive_file_id(url), "name": None, "subtitles": []}
-            return _route_download_source(src, user_hints, "", progress_msg_id)
-
-        download_url = normalize_download_url(url)
-        probe = probe_link(download_url)
-        if kind == "direct" or probe["kind"] == "direct":
-            return _link_route_file(url, probe, user_hints, progress_msg_id)
-        return _link_route_page(probe["final_url"], parse_page(probe["html"]), user_hints, progress_msg_id)
-    except CercaDownloadError as e:
-        log.warning(f"  link: download source refused: {e}")
-        _edit_or_send(progress_msg_id, _drive_refusal_text(str(e)))
-    except Exception as e:
-        log.warning(f"  link: cannot open link: {e}")
-        if user_hints:
-            # The title Valerio typed is enough to go through Radarr.
-            return _link_route_page(url, {}, user_hints, progress_msg_id)
-        code = getattr(e, "code", None)
-        reason = f"Il sito risponde con un errore ({code})." if code else "Non riesco ad aprire il link."
-        _link_not_understood(progress_msg_id, url, reason)
-
-
-def _link_route_x_post(url, user_hints, msg_id):
-    """An X post: if it links to a video file, download that file; otherwise the
-    post only names the film and goes through Radarr."""
-    post = fetch_x_post(url)
-    targets = [resolve_short_link(link) for link in post["links"][:_LINK_MAX_POST_LINKS]]
-    sources = find_download_sources(targets) if targets else []
-    post_text = post["text"]
-    if sources:
-        return _offer_download_sources(url, sources, post_text, user_hints, msg_id, intro="🔗 Nel post")
-    if not post_text and not user_hints:
-        return _link_not_understood(msg_id, url, "Non riesco a leggere il post (forse è privato o cancellato).")
-    # Expanded targets may be IMDb/TMDb links that name the film exactly.
-    page = {"title": "", "meta": {}, "json_ld": [], "hrefs": [], "text": f"{post_text} {' '.join(targets)}".strip()}
-    return _link_route_page(url, page, user_hints, msg_id)
-
-
-def _offer_download_sources(url, sources, context_text, user_hints, msg_id, intro):
-    """One file: go. Several: ask which one before downloading anything."""
-    if len(sources) == 1:
-        return _route_download_source(sources[0], user_hints, context_text, msg_id)
-    key = _link_hash(url)
-    requests_state = load_requests()
-    requests_state.setdefault("pending_links", {})[key] = {
-        "sources": sources,
-        "post_text": context_text,
-        "user_hints": user_hints,
-        "ts": datetime.now().isoformat(),
-    }
-    save_requests(requests_state)
-    rows = [[{"text": _source_label(src)[:60], "callback_data": f"link_src:{key}:{i}"}]
-            for i, src in enumerate(sources[:_LINK_MAX_CANDIDATES])]
-    rows.append([{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}])
-    return _edit_or_send(msg_id, f"{intro} ci sono {len(sources)} file da scaricare. Quale prendo?",
-                         reply_markup={"inline_keyboard": rows})
-
-
-def _route_download_source(src, user_hints, context_text, msg_id):
-    if src["kind"] == "archive":
-        return _link_route_archive(src["url"], user_hints, msg_id, context_text=context_text)
-    if src["kind"] == "drive":
-        probe = resolve_drive_download(src["drive_id"])
-        if src.get("name") and not probe.get("filename"):
-            probe["filename"] = src["name"]
-        return _link_route_file(src["url"], probe, user_hints, msg_id, context_text=context_text,
-                                drive_id=src["drive_id"], subtitles=src.get("subtitles") or [])
-    return _link_route_file(src["url"], src["probe"], user_hints, msg_id, context_text=context_text)
-
-
-def do_link_source(key, index, msg_id=None):
-    """Queue worker: the file Valerio picked among several in a post."""
-    requests_state = load_requests()
-    entry = requests_state.get("pending_links", {}).get(key)
-    sources = (entry or {}).get("sources") or []
-    if not (0 <= index < len(sources)):
-        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
-    _drop_pending_link(key)
-    _route_download_source(sources[index], entry.get("user_hints") or [], entry.get("post_text") or "", msg_id)
-
-
 def _link_not_understood(msg_id, url, reason):
     _edit_or_send(
         msg_id,
@@ -7230,7 +7233,8 @@ def _link_route_torrent(url, user_hints, msg_id):
                              intro="🧲 È un torrent: lo faccio cercare a Radarr, che lo scarica e lo rinomina.\n")
 
 
-def _offer_radarr_candidates(candidates, confident, msg_id, intro):
+def _offer_radarr_candidates(candidates, confident, msg_id, intro, button_prefix="",
+                             question="potrebbe essere uno di questi film. Quale scarico?"):
     film_hash = str(abs(hash(("scarica", tuple(c["tmdb_id"] for c in candidates)))))[:8]
     requests_state = load_requests()
     requests_state.setdefault("pending_radarr", {})[f"candidates:{film_hash}"] = {
@@ -7246,81 +7250,11 @@ def _offer_radarr_candidates(candidates, confident, msg_id, intro):
         do_scarica_releases(film_hash, candidates[0]["tmdb_id"], progress_msg_id=msg_id)
         return
     rows = _candidate_rows(candidates, "radarr_pick", film_hash)
+    if button_prefix:
+        for row in rows:
+            row[0]["text"] = (button_prefix + row[0]["text"].removeprefix("🎬 "))[:80]
     rows.append([{"text": "❌ Annulla", "callback_data": f"radarr_cancel:{film_hash}"}])
-    _edit_or_send(msg_id, f"{intro} potrebbe essere uno di questi film. Quale scarico?",
-                  reply_markup={"inline_keyboard": rows})
-
-
-def _link_route_archive(url, user_hints, msg_id, context_text=""):
-    identifier = urllib.parse.unquote(urllib.parse.urlparse(url).path).split("/")[2]
-    item = _archive_item(identifier)
-    if not item:
-        return _link_not_understood(msg_id, url, "Su archive.org non trovo un file video in questa pagina.")
-    file_url = _archive_file_url(identifier, item["file_name"])
-    hints = (user_hints
-             or guess_films_from_text(item["title"])
-             or identify_film_in_filename(item["file_name"])[0]
-             or [{"title": item["title"], "year": item["year"]}])
-    _offer_file_download(url, file_url, item["file_name"], item["size"], hints, msg_id,
-                         context_text="" if user_hints else context_text)
-
-
-def _link_route_file(url, probe, user_hints, msg_id, context_text="", drive_id=None, subtitles=None):
-    # A share link may answer with a web page; the name in the pasted URL still tells the film.
-    url_name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path))
-    filename = probe.get("filename") if probe.get("kind") == "direct" else None
-    filename = filename or url_name or None
-    hints, is_series = identify_film_in_filename(filename)
-    if is_series and not user_hints:
-        return _edit_or_send(msg_id, "📺 Il file sembra un episodio di una serie: per ora dai link scarico solo film.")
-    _offer_file_download(url, probe["final_url"], filename, probe.get("size"), user_hints or hints, msg_id,
-                         context_text="" if user_hints else context_text,
-                         drive_id=drive_id, subtitles=subtitles)
-
-
-def _offer_file_download(page_url, file_url, filename, size, hints, msg_id, context_text="",
-                         drive_id=None, subtitles=None):
-    candidates, confident = match_films_on_tmdb(hints) if hints else ([], False)
-    if not confident and context_text:
-        # The file name is not enough: the post around the link may name the film.
-        ctx_hints, ctx_tmdb, ctx_imdb, _ = identify_film_in_page(
-            {"title": "", "meta": {}, "json_ld": [], "hrefs": [], "text": context_text}, "")
-        ctx_candidates, ctx_confident = match_films_on_tmdb(ctx_hints, ctx_tmdb, ctx_imdb)
-        if ctx_confident or not candidates:
-            candidates, confident = ctx_candidates, ctx_confident
-        else:
-            for c in ctx_candidates:
-                if all(x["tmdb_id"] != c["tmdb_id"] for x in candidates):
-                    candidates.append(c)
-            candidates = candidates[:_LINK_MAX_CANDIDATES]
-    if not candidates:
-        return _link_not_understood(
-            msg_id, page_url,
-            f"È un file video (<code>{html.escape(filename or '?')}</code>), "
-            f"ma dal nome non capisco che film è.")
-    key = _link_hash(drive_id or file_url)
-    requests_state = load_requests()
-    requests_state.setdefault("pending_links", {})[key] = {
-        "file_url": file_url,
-        "drive_id": drive_id,
-        "subtitles": subtitles or [],
-        "filename": filename,
-        "size": size,
-        "candidates": candidates,
-        "ts": datetime.now().isoformat(),
-    }
-    save_requests(requests_state)
-    size_part = f" ({_human_size(size)})" if size else ""
-    if confident:
-        _edit_or_send(msg_id, f"🎞 È un file video{size_part}: <b>{html.escape(_film_label(candidates[0]))}</b>.\n"
-                              f"⬇️ Lo scarico in libreria…")
-        do_link_download(key, candidates[0]["tmdb_id"], msg_id=msg_id)
-        return
-    rows = _candidate_rows(candidates, "link_pick", key)
-    rows.append([{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}])
-    _edit_or_send(msg_id,
-                  f"🎞 È un file video{size_part}: <code>{html.escape(filename or '?')}</code>\n"
-                  f"Non sono sicuro di che film sia. Quale? Lo scarico solo dopo la tua scelta.",
+    _edit_or_send(msg_id, f"{intro} {question}",
                   reply_markup={"inline_keyboard": rows})
 
 
@@ -7341,116 +7275,927 @@ def _radarr_movie_folder(tmdb_id):
     return (os.path.basename(path.rstrip("/")) if path else None), bool(movie.get("hasFile"))
 
 
-def do_link_download(key, tmdb_id, msg_id=None):
-    """Queue worker: download a direct video link into the Radarr library folder."""
-    requests_state = load_requests()
-    entry = requests_state.get("pending_links", {}).get(key)
-    if not entry:
-        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
-    film = next((c for c in entry["candidates"] if c["tmdb_id"] == tmdb_id), None)
-    if not film:
-        return _edit_or_send(msg_id, "⚠️ Film non valido. Incollami di nuovo il link.")
-    label = _film_label(film)
+def _drop_pending_link(key):
+    rs = load_requests()
+    rs.get("pending_links", {}).pop(key, None)
+    save_requests(rs)
 
-    folder, already_in_library = _radarr_movie_folder(tmdb_id)
-    if already_in_library:
-        _drop_pending_link(key)
-        return _edit_or_send(msg_id, f"✅ <b>{html.escape(label)}</b> è già in libreria: non lo riscarico.")
 
-    tmp_dir = tempfile.mkdtemp(prefix="link_", dir=_link_staging_dir())
-    try:
-        ext = os.path.splitext(entry.get("filename") or "")[1].lower()
-        raw_path = os.path.join(tmp_dir, "movie" + (ext if ext in _CERCA_VIDEO_EXTS else ".mp4"))
-        last_edit = [0.0]
+def _drive_host(url):
+    return (urllib.parse.urlparse(url).hostname or "").lower() in _DRIVE_HOSTS
 
-        def progress(downloaded, total):
-            if not msg_id or time.time() - last_edit[0] < 5:
-                return
-            last_edit[0] = time.time()
-            body = f"⬇️ Scarico <b>{html.escape(label)}</b>\n"
-            body += (f"{_progress_bar(downloaded, total)}\n{_human_size(downloaded)} / {_human_size(total)}"
-                     if total else _human_size(downloaded))
-            tg_edit_message(msg_id, body)
 
-        _edit_or_send(msg_id, f"⬇️ Scarico <b>{html.escape(label)}</b>…")
-        file_url = entry["file_url"]
-        if entry.get("drive_id"):
-            # Drive's confirm token expires: ask for a fresh one right before downloading.
-            file_url = resolve_drive_download(entry["drive_id"])["final_url"]
-        download_archive_org(file_url, raw_path, progress_cb=progress,
-                             opener=lambda url, timeout=60: urllib.request.urlopen(_link_request(url), timeout=timeout))
-        if not _looks_like_video(raw_path):
-            with open(raw_path, "r", encoding="utf-8", errors="replace") as f:
-                head = f.read(4000)
-            if entry.get("drive_id") and _is_drive_quota_page(head):
-                raise CercaDownloadError(_DRIVE_QUOTA_ERROR)
-            raise CercaDownloadError("the link returned a web page, not a video file")
-        mkv_path = raw_path
-        if not raw_path.endswith(".mkv"):
-            _edit_or_send(msg_id, f"🔄 Converto in MKV (senza ricodificare) <b>{html.escape(label)}</b>…")
-            mkv_path = remux_to_mkv(raw_path, os.path.join(tmp_dir, "final.mkv"))
-        final_path = install_to_library(mkv_path, film["title"], film.get("year"), folder_name=folder)
-        saved_subs = _save_drive_subtitles(entry.get("subtitles") or [], final_path, tmp_dir)
-        _drop_pending_link(key)
-        log.info(f"  link: installed tmdb={tmdb_id} subtitles={len(saved_subs)}")
-        subs_line = (f"💬 Ho salvato anche i sottotitoli: {', '.join(saved_subs)}.\n" if saved_subs else "")
-        _edit_or_send(
-            msg_id,
-            f"✅ <b>{html.escape(label)}</b> è in libreria.\n"
-            f"📁 <code>{html.escape(final_path)}</code>\n"
-            f"{subs_line}"
-            f"Lo trovi su Emby. I sottotitoli italiani mancanti li cerco al prossimo giro.")
-    except CercaDownloadError as e:
-        log.warning(f"  link: download failed tmdb={tmdb_id}: {e}")
-        if str(e) == _DRIVE_QUOTA_ERROR:
-            _edit_or_send(msg_id, f"❌ Non ho scaricato <b>{html.escape(label)}</b>.\n" + _drive_refusal_text(str(e)))
-        else:
-            _edit_or_send(
-                msg_id,
-                f"❌ Non sono riuscito a scaricare <b>{html.escape(label)}</b>.\n"
-                f"Dettagli: <code>{html.escape(str(e.__cause__ or e))[:200]}</code>\n"
-                f"👉 Controlla che il link funzioni anche senza login, oppure prova /scarica {html.escape(film['title'])}.")
-    except Exception as e:
-        log.warning(f"  link: download failed tmdb={tmdb_id}: {e}")
-        _edit_or_send(
-            msg_id,
-            f"❌ Non sono riuscito a scaricare <b>{html.escape(label)}</b>.\n"
-            f"Dettagli: <code>{html.escape(str(e.__cause__ or e))[:200]}</code>\n"
-            f"👉 Controlla che il link funzioni anche senza login, oppure prova /scarica {html.escape(film['title'])}.")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+def drive_folder_id(url):
+    """Folder id of a Google Drive folder link, or None."""
+    if not _drive_host(url):
+        return None
+    m = _DRIVE_FOLDER_RE.search(urllib.parse.urlparse(url).path)
+    return m.group(1) if m else None
+
+
+def drive_file_id(url):
+    """File id of a Google Drive file link (/file/d/<id>, ?id=<id>), or None."""
+    if not _drive_host(url) or drive_folder_id(url):
+        return None
+    parsed = urllib.parse.urlparse(url)
+    m = _DRIVE_FILE_RE.search(parsed.path)
+    if m:
+        return m.group(1)
+    return dict(urllib.parse.parse_qsl(parsed.query)).get("id")
+
+
+def _is_drive_quota_page(text):
+    """Drive's 'Quota exceeded' page: too many downloads of this file today."""
+    title = re.search(r"<title>([^<]*)</title>", text or "", re.IGNORECASE)
+    return bool(title and re.search(r"quota", title.group(1), re.IGNORECASE))
+
+
+def _subtitle_lang(name, content_path=None):
+    """'it' / 'en' / other 2-letter code for a subtitle file, from its name, else its text."""
+    tokens = re.split(r"[\W_]+", os.path.splitext(name.lower())[0])
+    for code, words in (("it", ("it", "ita", "italian", "italiano")), ("en", ("en", "eng", "english"))):
+        if any(t in words for t in tokens[1:] or tokens):
+            return code
+    if content_path:
+        detected = detect_language_from_srt(content_path)
+        if detected != "unknown":
+            return detected
+    return "und"
+
+# --- resolvers: one per file service -------------------------------------------
+#
+# Each resolver takes the pasted URL and returns a list of `_file(...)` dicts
+# (videos, plus anything else in a folder so that archives can be explained),
+# or raises ResolverError. `refresh` marks files whose direct URL must be asked
+# for again right before downloading (one-time tokens).
+
+_DRIVE_HOSTS = ("drive.google.com", "docs.google.com", "drive.usercontent.google.com")
+_DRIVE_FOLDER_RE = re.compile(r"/drive/(?:u/\d+/)?folders/([\w-]+)")
+_DRIVE_FILE_RE = re.compile(r"/file/d/([\w-]+)")
+_DRIVE_ENTRY_RE = re.compile(r'id="entry-([\w-]+)".*?flip-entry-title">([^<]+)<', re.DOTALL)
+_DRIVE_FORM_RE = re.compile(r'<form[^>]*id="download-form"[^>]*action="([^"]+)"', re.IGNORECASE)
+_DRIVE_INPUT_RE = re.compile(r'<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"', re.IGNORECASE)
+
+
+def list_drive_folder(folder_id, opener=None):
+    """Files of a public Drive folder, read from its embeddable view (no login,
+    no API key). Returns [{id, name}]. Raises on network errors."""
+    url = "https://drive.google.com/embeddedfolderview?" + urllib.parse.urlencode({"id": folder_id})
+    page = _fetch_text(url, opener=opener)
+    return [{"id": fid, "name": html.unescape(name).strip()} for fid, name in _DRIVE_ENTRY_RE.findall(page)]
+
+
+def resolve_drive_download(file_id, prober=None):
+    """Probe dict for the real download of a Drive file. Big files first answer
+    with a "can't scan for viruses" page whose form carries a one-time `uuid`;
+    we submit that form. Probes ask for one byte, so they do not count against
+    Drive's per-file download quota. Raises ResolverError('quota'|'private')."""
+    prober = prober or (lambda u, read_page=True: probe_link(u, read_page=read_page, first_byte_only=True))
+    url = "https://drive.usercontent.google.com/download?" + urllib.parse.urlencode(
+        {"id": file_id, "export": "download"})
+    probe = prober(url)
+    if probe["kind"] == "direct":
+        return probe
+    page = probe.get("html") or ""
+    form = _DRIVE_FORM_RE.search(page)
+    if form:
+        fields = dict(_DRIVE_INPUT_RE.findall(page))
+        confirmed = html.unescape(form.group(1)) + "?" + urllib.parse.urlencode(fields)
+        probe = prober(confirmed)
+        if probe["kind"] == "direct":
+            return probe
+        page = probe.get("html") or ""
+    if _is_drive_quota_page(page):
+        raise ResolverError("quota", "Google Drive")
+    raise ResolverError("private", "Google Drive")
+
+
+def _drive_file(file_id, name=None, subtitles=None):
+    probe = resolve_drive_download(file_id)
+    return _file("Google Drive", name=probe.get("filename") or name, url=probe["final_url"], size=probe.get("size"),
+                 content_type=probe.get("content_type"), refresh={"kind": "drive", "id": file_id},
+                 subtitles=subtitles)
+
+
+def resolve_google_drive(url):
+    folder = drive_folder_id(url)
+    if folder:
         try:
-            # Leave no empty helper folder in the library for Emby/Radarr to list.
-            os.rmdir(os.path.dirname(tmp_dir))
-        except OSError:
-            pass
-
-
-def _save_drive_subtitles(subtitles, video_path, tmp_dir):
-    """Save .srt files from the same Drive folder next to the video as
-    <video>.<lang>.srt. Best effort: a failure never undoes the film."""
-    saved = []
-    base = os.path.splitext(video_path)[0]
-    for sub in subtitles:
-        try:
-            probe = resolve_drive_download(sub["id"])
-            tmp_path = os.path.join(tmp_dir, "sub.srt")
-            download_archive_org(probe["final_url"], tmp_path,
-                                 opener=lambda url, timeout=60: urllib.request.urlopen(_link_request(url), timeout=timeout))
-            lang = _subtitle_lang(sub["name"], tmp_path)
-            dest = f"{base}.{lang}.srt"
-            if os.path.exists(dest):
+            files = list_drive_folder(folder)
+        except urllib.error.HTTPError as e:
+            raise ResolverError("not_found" if e.code == 404 else "private", "Google Drive")
+        if not files:
+            raise ResolverError("no_video", "Google Drive")
+        subs = [_file("Google Drive", name=f["name"], refresh={"kind": "drive", "id": f["id"]})
+                for f in files if file_name_kind(f["name"]) == "subtitle"]
+        out = []
+        for f in files:
+            if file_name_kind(f["name"]) == "subtitle":
                 continue
-            shutil.move(tmp_path, dest)
-            saved.append(lang.upper())
-        except Exception as e:
-            log.warning(f"  link: subtitle not saved: {e}")
-    return saved
+            # Size and type come later, only for the file Valerio actually wants.
+            out.append(_file("Google Drive", name=f["name"], refresh={"kind": "drive", "id": f["id"]},
+                             subtitles=subs, ref=f"https://drive.google.com/file/d/{f['id']}/view"))
+        return out
+    return [_drive_file(drive_file_id(url))]
 
+
+def resolve_dropbox(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.path.startswith(("/sh/", "/scl/fo/")):
+        raise ResolverError("dropbox_folder", "Dropbox")
+    query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+    query["dl"] = "1"
+    direct = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query)))
+    return [_file("Dropbox", name=os.path.basename(parsed.path), url=direct)]
+
+
+def _onedrive_share_id(url):
+    return "u!" + base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def resolve_onedrive(url, fetch=None):
+    host = _host_of(url)
+    if host.endswith("sharepoint.com"):
+        sep = "&" if "?" in url else "?"
+        return [_file("OneDrive", url=f"{url}{sep}download=1")]
+    fetch = fetch or _fetch_json
+    api = f"https://api.onedrive.com/v1.0/shares/{_onedrive_share_id(url)}/driveItem?$expand=children"
+    try:
+        item = fetch(api)
+    except urllib.error.HTTPError as e:
+        raise ResolverError("not_found" if e.code == 404 else "private", "OneDrive")
+    items = [item] if "file" in item else [c for c in item.get("children") or [] if "file" in c]
+    if not items:
+        raise ResolverError("no_video", "OneDrive")
+    return [_file("OneDrive", name=i.get("name"), url=i.get("@content.downloadUrl"), size=i.get("size"),
+                  content_type=(i.get("file") or {}).get("mimeType")) for i in items if i.get("@content.downloadUrl")]
+
+
+_MEGA_FILE_RE = re.compile(r"/(?:file/|#!)([\w-]{8})")
+
+
+def resolve_mega(url, fetch=None):
+    """MEGA encrypts names, so we only learn the size here; `megadl` (megatools)
+    decrypts while downloading."""
+    if "/folder/" in url or "#F!" in url:
+        raise ResolverError("mega_folder", "MEGA")
+    m = _MEGA_FILE_RE.search(url)
+    if not m or "#" not in url:
+        raise ResolverError("not_found", "MEGA")
+    fetch = fetch or _fetch_json
+    try:
+        res = fetch(f"https://g.api.mega.co.nz/cs?id={int(time.time())}", data=[{"a": "g", "p": m.group(1)}],
+                    method="POST")
+    except urllib.error.HTTPError:
+        raise ResolverError("refused", "MEGA")
+    first = res[0] if isinstance(res, list) and res else res
+    if isinstance(first, int):
+        raise ResolverError({-9: "not_found", -2: "not_found", -11: "private", -16: "private",
+                             -17: "quota", -4: "quota"}.get(first, "refused"), "MEGA")
+    return [_file("MEGA", size=first.get("s"), method="mega", ref=url)]
+
+
+_MEDIAFIRE_LINK_RE = re.compile(r'href="(https?://download\d*\.mediafire\.com/[^"]+)"', re.IGNORECASE)
+_MEDIAFIRE_NAME_RE = re.compile(r'<div class="filename">([^<]+)<|class="dl-btn-label"[^>]*title="([^"]+)"',
+                                re.IGNORECASE)
+
+
+def mediafire_direct(page_url, fetch_text=None):
+    """(direct URL, file name) read from a MediaFire file page."""
+    page = (fetch_text or _fetch_text)(page_url)
+    link = _MEDIAFIRE_LINK_RE.search(page)
+    if not link:
+        raise ResolverError("not_found", "MediaFire")
+    name = _MEDIAFIRE_NAME_RE.search(page)
+    direct = html.unescape(link.group(1))
+    name = html.unescape(next(g for g in name.groups() if g)) if name else os.path.basename(
+        urllib.parse.unquote(urllib.parse.urlparse(direct).path))
+    return direct, name
+
+
+def resolve_mediafire(url, fetch=None, fetch_text=None):
+    folder = re.search(r"/folder/([a-z0-9]+)", url, re.IGNORECASE)
+    if folder:
+        fetch = fetch or _fetch_json
+        api = ("https://www.mediafire.com/api/1.5/folder/get_content.php?" + urllib.parse.urlencode(
+            {"folder_key": folder.group(1), "content_type": "files", "response_format": "json", "chunk": "1"}))
+        data = fetch(api)
+        files = (((data.get("response") or {}).get("folder_content") or {}).get("files")) or []
+        if not files:
+            raise ResolverError("no_video", "MediaFire")
+        return [_file("MediaFire", name=f.get("filename"), size=int(f["size"]) if str(f.get("size", "")).isdigit() else None,
+                      refresh={"kind": "mediafire", "page": f"https://www.mediafire.com/file/{f['quickkey']}"})
+                for f in files if f.get("quickkey")]
+    direct, name = mediafire_direct(url, fetch_text=fetch_text)
+    return [_file("MediaFire", name=name, url=direct, refresh={"kind": "mediafire", "page": url})]
+
+
+def resolve_pixeldrain(url, fetch=None):
+    fetch = fetch or _fetch_json
+    path = urllib.parse.urlparse(url).path
+    m = re.match(r"/(u|l)/([\w-]+)", path)
+    if not m:
+        raise ResolverError("not_found", "pixeldrain")
+    try:
+        if m.group(1) == "u":
+            infos = [dict(fetch(f"https://pixeldrain.com/api/file/{m.group(2)}/info"), id=m.group(2))]
+        else:
+            infos = fetch(f"https://pixeldrain.com/api/list/{m.group(2)}").get("files") or []
+    except urllib.error.HTTPError as e:
+        raise ResolverError("not_found" if e.code == 404 else "refused", "pixeldrain")
+    return [_file("pixeldrain", name=i.get("name"), size=i.get("size"), content_type=i.get("mime_type"),
+                  url=f"https://pixeldrain.com/api/file/{i['id']}?download") for i in infos if i.get("id")]
+
+
+_GOFILE_DEFAULT_WT = "4fd6sg89d7s6"
+
+
+def resolve_gofile(url, fetch=None, fetch_text=None):
+    """gofile needs a free guest token; the files are then served to that token
+    (Cookie accountToken=...)."""
+    fetch = fetch or _fetch_json
+    code = re.search(r"/d/([\w-]+)", urllib.parse.urlparse(url).path)
+    if not code:
+        raise ResolverError("not_found", "gofile")
+    account = fetch("https://api.gofile.io/accounts", data={}, method="POST")
+    token = (account.get("data") or {}).get("token")
+    if not token:
+        raise ResolverError("refused", "gofile")
+    try:
+        script = (fetch_text or _fetch_text)("https://gofile.io/dist/js/global.js")
+        wt = re.search(r"""wt\s*[:=]\s*["']([\w-]+)["']""", script)
+        wt = wt.group(1) if wt else _GOFILE_DEFAULT_WT
+    except Exception:
+        wt = _GOFILE_DEFAULT_WT
+    data = fetch(f"https://api.gofile.io/contents/{code.group(1)}?" + urllib.parse.urlencode({"wt": wt}),
+                 headers={"Authorization": f"Bearer {token}", "X-Website-Token": wt})
+    if data.get("status") != "ok":
+        status = str(data.get("status"))
+        raise ResolverError("not_found" if "notFound" in status else
+                            "private" if "password" in status.lower() else "refused", "gofile")
+    content = data.get("data") or {}
+    nodes = [content] if content.get("type") == "file" else list((content.get("children") or {}).values())
+    cookie = {"Cookie": f"accountToken={token}"}
+    return [_file("gofile", name=n.get("name"), size=n.get("size"), content_type=n.get("mimetype"),
+                  url=n.get("link"), headers=cookie) for n in nodes if n.get("type") == "file" and n.get("link")]
+
+
+_WETRANSFER_RE = re.compile(r"/downloads/([0-9a-f]+)/(?:([0-9a-f]+)/)?([0-9a-f]+)")
+_WETRANSFER_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
+
+def wetransfer_link(transfer_id, security_hash, file_id, fetch=None):
+    data = (fetch or _fetch_json)(f"https://wetransfer.com/api/v4/transfers/{transfer_id}/download",
+                                  data={"security_hash": security_hash, "intent": "single_file",
+                                        "file_ids": [file_id]},
+                                  headers=_WETRANSFER_HEADERS, method="POST")
+    if not data.get("direct_link"):
+        raise ResolverError("expired", "WeTransfer")
+    return data["direct_link"]
+
+
+def resolve_wetransfer(url, fetch=None):
+    m = _WETRANSFER_RE.search(urllib.parse.urlparse(url).path)
+    if not m:
+        raise ResolverError("not_found", "WeTransfer")
+    transfer_id, security_hash = m.group(1), m.group(3)
+    fetch = fetch or _fetch_json
+    try:
+        data = fetch(f"https://wetransfer.com/api/v4/transfers/{transfer_id}/prepare-download",
+                     data={"security_hash": security_hash}, headers=_WETRANSFER_HEADERS, method="POST")
+    except urllib.error.HTTPError as e:
+        raise ResolverError("not_found" if e.code == 404 else "refused", "WeTransfer")
+    if data.get("state") not in (None, "downloadable"):
+        raise ResolverError("expired", "WeTransfer")
+    return [_file("WeTransfer", name=i.get("name"), size=i.get("size"),
+                  refresh={"kind": "wetransfer", "transfer": transfer_id, "hash": security_hash, "file": i["id"]})
+            for i in data.get("items") or [] if i.get("id")]
+
+
+def resolve_archive_org(url):
+    identifier = urllib.parse.unquote(urllib.parse.urlparse(url).path).split("/")[2]
+    item = _archive_item(identifier)
+    if not item:
+        raise ResolverError("no_video", "archive.org")
+    return [_file("archive.org", name=item["file_name"], url=_archive_file_url(identifier, item["file_name"]),
+                  size=item["size"], title_hint=item["title"], year_hint=item["year"])]
+
+
+def resolve_direct(url):
+    name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path))
+    return [_file(_host_of(url), name=name, url=url)]
+
+
+def _is_direct_file_path(url):
+    name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path))
+    return file_name_kind(name) in ("video", "subtitle", "archive", "executable")
+
+
+# (service, matcher(host, url), resolver). First match wins; order matters.
+LINK_RESOLVERS = [
+    ("Google Drive", lambda h, u: h in _DRIVE_HOSTS and bool(drive_folder_id(u) or drive_file_id(u)),
+     resolve_google_drive),
+    ("Dropbox", lambda h, u: h.endswith(("dropbox.com", "dropboxusercontent.com")), resolve_dropbox),
+    ("OneDrive", lambda h, u: h in ("1drv.ms", "onedrive.live.com", "onedrive.com") or h.endswith("sharepoint.com"),
+     resolve_onedrive),
+    ("MEGA", lambda h, u: h in ("mega.nz", "mega.co.nz", "mega.io"), resolve_mega),
+    ("MediaFire", lambda h, u: h.endswith("mediafire.com"), resolve_mediafire),
+    ("pixeldrain", lambda h, u: h in ("pixeldrain.com", "pixeldrain.net"), resolve_pixeldrain),
+    ("gofile", lambda h, u: h == "gofile.io", resolve_gofile),
+    ("WeTransfer", lambda h, u: h.endswith("wetransfer.com"), resolve_wetransfer),
+    ("archive.org", lambda h, u: h == "archive.org" and urllib.parse.urlparse(u).path.startswith("/details/"),
+     resolve_archive_org),
+    ("direct", lambda h, u: _is_direct_file_path(u), resolve_direct),
+]
+
+
+def find_resolver(url):
+    host = _host_of(url)
+    for service, matches, resolver in LINK_RESOLVERS:
+        try:
+            if matches(host, url):
+                return service, resolver
+        except Exception:
+            continue
+    return None, None
+
+
+def fc_direct_url(fc):
+    """Fresh direct URL for a file, asking the service again when its links
+    are one-time (Drive uuid, MediaFire, WeTransfer). Updates fc in place."""
+    refresh = fc.get("refresh") or {}
+    kind = refresh.get("kind")
+    if kind == "drive":
+        probe = resolve_drive_download(refresh["id"])
+        fc.update(url=probe["final_url"], size=fc.get("size") or probe.get("size"),
+                  content_type=fc.get("content_type") or probe.get("content_type"),
+                  name=fc.get("name") or probe.get("filename"))
+    elif kind == "mediafire":
+        direct, name = mediafire_direct(refresh["page"])
+        fc.update(url=direct, name=fc.get("name") or clean_file_name(name))
+    elif kind == "wetransfer":
+        fc["url"] = wetransfer_link(refresh["transfer"], refresh["hash"], refresh["file"])
+    if fc.get("url"):
+        fc["host"] = _host_of(fc["url"])
+    return fc.get("url")
+
+
+def fill_file_details(fc):
+    """Size, type and name from the server, reading one byte only."""
+    if fc.get("method") != "http":
+        return fc
+    url = fc_direct_url(fc)
+    if not url:
+        raise ResolverError("not_found", fc.get("service") or "?")
+    if fc.get("size") is None or not fc.get("content_type") or not fc.get("name"):
+        probe = probe_link(url, read_page=True, first_byte_only=True, headers=fc.get("headers"))
+        if probe["kind"] == "page" and _is_drive_quota_page(probe.get("html") or ""):
+            raise ResolverError("quota", fc.get("service") or "?")
+        fc["size"] = fc.get("size") or probe.get("size")
+        fc["content_type"] = fc.get("content_type") or probe.get("content_type")
+        fc["name"] = fc.get("name") or probe.get("filename")
+    return fc
+
+
+# --- generic fallback: video links on an unknown page ---------------------------
+
+def find_video_links_in_page(page, base_url, prober=None):
+    """One hop: <video>/<source>, og:video, links to video files and links that
+    say "download"; kept only if the server answers with a video."""
+    prober = prober or (lambda u: probe_link(u, read_page=False, first_byte_only=True))
+    meta = page.get("meta") or {}
+    raw = list(page.get("media") or [])
+    raw += [meta.get(k) for k in ("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream")]
+    hrefs = page.get("hrefs") or []
+    raw += [h for h in hrefs if file_name_kind(os.path.basename(urllib.parse.urlparse(h).path)) == "video"]
+    raw += [h for h in hrefs if re.search(r"download|scarica", h, re.IGNORECASE)]
+    candidates = []
+    for link in raw:
+        if not link:
+            continue
+        full = urllib.parse.urljoin(base_url, html.unescape(link))
+        if full.lower().startswith(("http://", "https://")) and full not in candidates and full != base_url:
+            candidates.append(full)
+    found = []
+    for link in candidates[:_LINK_MAX_PAGE_PROBES]:
+        try:
+            probe = prober(link)
+        except UnsafeLinkError:
+            log.warning(f"  link: page link to an internal address skipped host={_host_of(link)}")
+            continue
+        except Exception:
+            continue
+        if probe["kind"] == "direct":
+            found.append(_file(_host_of(base_url), name=probe.get("filename"), url=probe["final_url"],
+                               size=probe.get("size"), content_type=probe.get("content_type"), fallback=True))
+    log.info(f"  link: fallback host={_host_of(base_url)} candidates={len(candidates)} videos={len(found)}")
+    return found
+
+
+def _known_file_host(url):
+    host = _host_of(url)
+    for known, name in _KNOWN_FILE_HOSTS.items():
+        if host == known or host.endswith("." + known):
+            return name
+    return None
+
+class _PageTextParser(html.parser.HTMLParser):
+    """Collect what a page says about itself: <title>, meta tags, JSON-LD
+    blocks, link targets, <video>/<source> sources and the visible text."""
+
+    _SKIP = {"script", "style", "noscript", "svg", "template"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.meta = {}
+        self.json_ld = []
+        self.hrefs = []
+        self.media = []
+        self.text_parts = []
+        self._stack = []
+        self._in_json_ld = False
+        self._json_buf = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta":
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            if key and attrs.get("content"):
+                self.meta.setdefault(key, attrs["content"].strip())
+            return
+        if tag == "a" and attrs.get("href"):
+            self.hrefs.append(attrs["href"])
+        if tag in ("video", "source") and attrs.get("src"):
+            self.media.append(attrs["src"])
+        if tag == "script" and (attrs.get("type") or "").lower() == "application/ld+json":
+            self._in_json_ld = True
+            self._json_buf = []
+        if tag in ("br", "img", "input", "link", "hr", "source"):
+            return
+        self._stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._in_json_ld:
+            self.json_ld.append("".join(self._json_buf))
+            self._in_json_ld = False
+        while self._stack:
+            if self._stack.pop() == tag:
+                break
+
+    def handle_data(self, data):
+        if self._in_json_ld:
+            self._json_buf.append(data)
+            return
+        if any(t in self._SKIP for t in self._stack):
+            return
+        if self._stack and self._stack[-1] == "title":
+            self.title += data
+            return
+        cleaned = data.strip()
+        if cleaned:
+            self.text_parts.append(cleaned)
+
+
+def parse_page(page_html):
+    """Return {title, meta, json_ld, hrefs, media, text} for an HTML document."""
+    parser = _PageTextParser()
+    try:
+        parser.feed(page_html or "")
+        parser.close()
+    except Exception as e:
+        log.debug(f"  link: html parse error: {e}")
+    return {
+        "title": re.sub(r"\s+", " ", parser.title).strip(),
+        "meta": parser.meta,
+        "json_ld": parser.json_ld,
+        "hrefs": parser.hrefs,
+        "media": parser.media,
+        "text": re.sub(r"\s+", " ", " ".join(parser.text_parts)).strip(),
+    }
+
+
+def _text_page(text, title=""):
+    return {"title": title, "meta": {}, "json_ld": [], "hrefs": [], "media": [], "text": text or ""}
+
+
+# --- YouTube ---------------------------------------------------------------------
+
+_YOUTUBE_HOSTS = ("youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "youtube-nocookie.com")
+_YOUTUBE_SHORT_VIDEO_RE = re.compile(
+    r"\b(trailer|teaser|clip|scene|scena|recensione|review|featurette|promo|spot|behind the scenes|"
+    r"making of|reaction|explained|spiegazione|interview|intervista|analysis|analisi|ending)\b", re.IGNORECASE)
+_YOUTUBE_ERRORS = (
+    ("private video", "è un video privato."),
+    ("confirm your age", "ha il limite di età e servono i cookie di un account YouTube (YT_COOKIES_FILE)."),
+    ("age-restricted", "ha il limite di età e servono i cookie di un account YouTube (YT_COOKIES_FILE)."),
+    ("not a bot", "YouTube chiede di dimostrare di non essere un bot: servono i cookie (YT_COOKIES_FILE)."),
+    ("members-only", "è riservato agli abbonati del canale."),
+    ("join this channel", "è riservato agli abbonati del canale."),
+    ("live event", "è una diretta che non è ancora iniziata."),
+    ("premieres in", "è una prima che non è ancora iniziata."),
+    ("not available in your country", "non è disponibile in Italia."),
+    ("unavailable", "non è disponibile (rimosso o bloccato)."),
+    ("removed", "è stato rimosso."),
+)
+
+
+class YoutubeError(Exception):
+    def __init__(self, text):
+        super().__init__(text)
+        self.text = text
+
+
+def youtube_target(url):
+    """('video', id) | ('playlist', url) | ('channel', url) | (None, None)."""
+    parsed = urllib.parse.urlparse(url)
+    host = _host_of(url)
+    if host not in _YOUTUBE_HOSTS:
+        return None, None
+    path = parsed.path
+    query = dict(urllib.parse.parse_qsl(parsed.query))
+    if host == "youtu.be":
+        vid = path.strip("/").split("/")[0]
+        return ("video", vid) if vid else (None, None)
+    m = re.match(r"/(?:shorts|live|embed|v)/([\w-]{6,})", path)
+    if m:
+        return "video", m.group(1)
+    if path == "/watch" and query.get("v"):
+        return "video", query["v"]
+    if path == "/playlist" and query.get("list"):
+        return "playlist", url
+    if re.match(r"/(@[^/]+|channel/|c/|user/)", path):
+        return "channel", url
+    return None, None
+
+
+def youtube_info(url, runner=None, playlist=False):
+    """yt-dlp metadata without downloading. Raises YoutubeError with an
+    Italian reason when the video can't be had."""
+    import subprocess
+    runner = runner or subprocess.run
+    cmd = [_ytdlp_binary(), "-J", "--no-warnings", "--skip-download"]
+    cmd += ["--flat-playlist", "--playlist-end", "10"] if playlist else ["--no-playlist"]
+    cmd += [url] + _ytdlp_cookies_args()
+    try:
+        proc = runner(cmd, capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        raise YoutubeError("manca yt-dlp nel container di HAL.")
+    except Exception as e:
+        raise YoutubeError(f"yt-dlp non risponde ({e}).")
+    if proc.returncode != 0:
+        err = (proc.stderr or "").lower()
+        for needle, text in _YOUTUBE_ERRORS:
+            if needle in err:
+                raise YoutubeError(text)
+        raise YoutubeError("YouTube non mi dà il video.")
+    try:
+        return json.loads(proc.stdout or "{}")
+    except ValueError:
+        raise YoutubeError("yt-dlp ha risposto in modo strano.")
+
+
+def _youtube_max_height(info):
+    heights = [f.get("height") or 0 for f in info.get("formats") or []]
+    return max(heights) if heights else info.get("height")
+
+
+def _link_route_youtube(url, user_hints, context_text, msg_id):
+    kind, ref = youtube_target(url)
+    if kind in ("playlist", "channel"):
+        info = youtube_info(ref, playlist=True)
+        entries = [e for e in info.get("entries") or [] if e.get("id")][:_LINK_MAX_CANDIDATES]
+        if not entries:
+            return _edit_or_send(msg_id, "📺 È una playlist o un canale YouTube: non scarico niente in blocco.\n"
+                                         "👉 Mandami il link del singolo video.")
+        sources = [{"kind": "youtube", "url": f"https://www.youtube.com/watch?v={e['id']}",
+                    "label": f"📺 {e.get('title') or e['id']}" + (f" ({_format_duration(e['duration'])})"
+                                                                  if e.get("duration") else "")}
+                   for e in entries]
+        return _offer_sources(url, sources, context_text, user_hints, msg_id,
+                              intro="📺 È una playlist o un canale YouTube: non scarico niente in blocco.\nQuale video")
+    info = youtube_info(f"https://www.youtube.com/watch?v={ref}")
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+        return _edit_or_send(msg_id, "📺 È una diretta YouTube: non la scarico.")
+    title = info.get("title") or ""
+    duration = info.get("duration") or 0
+    description = (info.get("description") or "")[:1500]
+    height = _youtube_max_height(info)
+    log.info(f"  link: youtube duration={duration} height={height} short_words={bool(_YOUTUBE_SHORT_VIDEO_RE.search(title))}")
+    page = {**_text_page(description, title=title)}
+    is_film = duration >= YOUTUBE_FILM_MIN_SECONDS and not _YOUTUBE_SHORT_VIDEO_RE.search(title)
+    if not is_film:
+        hints, tmdb_ids, imdb_ids, _ = ((user_hints, [], [], "user") if user_hints
+                                        else identify_film_in_page(page, url))
+        candidates, _ = match_films_on_tmdb(hints, tmdb_ids, imdb_ids)
+        head = f"📺 È un video corto ({_format_duration(duration)}): non lo scarico come film."
+        if not candidates:
+            return _edit_or_send(msg_id, f"{head}\nE non capisco di che film parla.")
+        return _offer_radarr_candidates(candidates, False, msg_id, intro=head, button_prefix="🔎 Cerca su Radarr: ",
+                                        question="Parla di uno di questi film: lo cerco su Radarr?")
+    fc = _file("YouTube", name=title, method="youtube", ref=ref, duration=duration, height=height,
+               url=f"https://www.youtube.com/watch?v={ref}")
+    return _offer_file(fc, user_hints, context_text, msg_id, origin_url=url, extra_page=page)
+
+
+# --- main flow -------------------------------------------------------------------
+
+def handle_pasted_link(text):
+    """Main thread: a chat message containing a link. Queues the slow work and
+    returns True; returns False when there is no link (caller falls back to
+    the library search)."""
+    url, _ = extract_link(text)
+    if not url:
+        return False
+    pos = queue_position()
+    result = tg_send("🔗 Guardo il link e cerco di capire di che film si tratta…"
+                     + (f"\n⏳ Posizione {pos + 1}" if pos > 0 else ""))
+    msg_id = result["result"]["message_id"] if result and result.get("ok") else None
+    download_queue.put({"type": "link", "text": text, "msg_id": msg_id})
+    return True
+
+
+def do_link(text, progress_msg_id=None):
+    """Queue worker: understand the pasted link and route it."""
+    url, extra = extract_link(text)
+    if not url:
+        return
+    if not TMDB_API_KEY:
+        _edit_or_send(progress_msg_id, "❌ Manca TMDB_API_KEY: senza non riesco a riconoscere il film.")
+        return
+    user_hints = parse_user_hint(extra)
+    msg_id = progress_msg_id
+    try:
+        if url.lower().startswith("magnet:"):
+            return _link_route_torrent(url, user_hints, msg_id)
+        url = resolve_short_link(url)
+        log.info(f"  link: host={_host_of(url)} hint={'yes' if extra else 'no'}")
+        if urllib.parse.unquote(urllib.parse.urlparse(url).path).lower().endswith(".torrent"):
+            return _link_route_torrent(url, user_hints, msg_id)
+        check_url_safe(url)
+        if youtube_target(url)[0]:
+            return _link_route_youtube(url, user_hints, "", msg_id)
+        host = _host_of(url)
+        if host in _LINK_X_HOSTS and "/status" in urllib.parse.urlparse(url).path:
+            return _link_route_x_post(url, user_hints, msg_id)
+        service, resolver = find_resolver(url)
+        if resolver:
+            return _offer_files(resolver(url), "", user_hints, msg_id, origin_url=url)
+        return _link_route_unknown(url, user_hints, msg_id)
+    except UnsafeLinkError as e:
+        log.warning(f"  link: blocked unsafe link reason={e.reason}")
+        _edit_or_send(msg_id, "🛑 Ho bloccato il link: punta a un indirizzo interno o non pubblico "
+                              "(rete di casa, servizi del NAS) o non è un normale link web. Non lo apro.")
+    except ResolverError as e:
+        log.warning(f"  link: resolver refused service={e.service} code={e.code}")
+        _edit_or_send(msg_id, _resolver_text(e))
+    except YoutubeError as e:
+        log.warning(f"  link: youtube refused: {e.text}")
+        _edit_or_send(msg_id, f"📺 Non scarico questo video YouTube: {e.text}")
+    except Exception as e:
+        log.warning(f"  link: cannot open link host={_host_of(url)}: {type(e).__name__}")
+        if user_hints:
+            # The title Valerio typed is enough to go through Radarr.
+            return _link_route_page(url, {}, user_hints, msg_id)
+        code = getattr(e, "code", None)
+        reason = f"Il sito risponde con un errore ({code})." if code else "Non riesco ad aprire il link."
+        _link_not_understood(msg_id, url, reason)
+
+
+def _link_route_unknown(url, user_hints, msg_id):
+    """No resolver: a file? a page with video links? or a page naming a film?"""
+    probe = probe_link(url)
+    if probe["kind"] == "direct":
+        fc = _file(_host_of(url), name=probe.get("filename"), url=probe["final_url"], size=probe.get("size"),
+                   content_type=probe.get("content_type"))
+        return _offer_files([fc], "", user_hints, msg_id, origin_url=url)
+    page = parse_page(probe.get("html") or "")
+    files = find_video_links_in_page(page, probe["final_url"])
+    if files:
+        context = " ".join(x for x in [page.get("title"), page["meta"].get("og:title"),
+                                       page["meta"].get("og:description")] if x)
+        return _offer_files(files, context, user_hints, msg_id, origin_url=url)
+    known = _known_file_host(url)
+    if known:
+        log.info(f"  link: unsupported file host={_host_of(url)}")
+        return _edit_or_send(msg_id, f"🔒 È un link di <b>{html.escape(known)}</b>: da questo servizio non so ancora "
+                                     f"scaricare, e nella pagina non trovo il file video.\n"
+                                     f"👉 Se hai un link Drive, Dropbox, MEGA, WeTransfer o diretto, mandami quello.")
+    return _link_route_page(probe["final_url"], page, user_hints, msg_id)
+
+
+def _link_route_x_post(url, user_hints, msg_id):
+    """An X post: files linked in it win; otherwise the post names the film → Radarr."""
+    post = fetch_x_post(url)
+    targets = []
+    for link in post["links"][:_LINK_MAX_POST_LINKS]:
+        try:
+            targets.append(resolve_short_link(link))
+        except UnsafeLinkError:
+            log.warning("  link: post link to an internal address skipped")
+    files, youtube, refusals = [], [], []
+    for target in targets:
+        host = _host_of(target)
+        if host in _LINK_X_HOSTS or host == "pic.twitter.com" or host in _SHORTENER_HOSTS:
+            continue
+        if youtube_target(target)[0]:
+            youtube.append(target)
+            continue
+        service, resolver = find_resolver(target)
+        try:
+            if resolver:
+                files.extend(resolver(target))
+                continue
+            probe = probe_link(target, read_page=False, first_byte_only=True)
+            if probe["kind"] == "direct":
+                files.append(_file(host, name=probe.get("filename"), url=probe["final_url"],
+                                   size=probe.get("size"), content_type=probe.get("content_type")))
+        except ResolverError as e:
+            refusals.append(e)
+        except Exception as e:
+            log.info(f"  link: post link not usable host={host}: {type(e).__name__}")
+    log.info(f"  link: post links={len(post['links'])} files={len(files)} youtube={len(youtube)} refused={len(refusals)}")
+    post_text = post["text"]
+    if files:
+        return _offer_files(files, post_text, user_hints, msg_id, origin_url=url, intro="🔗 Nel post")
+    if youtube:
+        return _link_route_youtube(youtube[0], user_hints, post_text, msg_id)
+    if refusals:
+        return _edit_or_send(msg_id, _resolver_text(refusals[0]))
+    if not post_text and not user_hints:
+        return _link_not_understood(msg_id, url, "Non riesco a leggere il post (forse è privato o cancellato).")
+    # Expanded targets may be IMDb/TMDb links that name the film exactly.
+    page = _text_page(f"{post_text} {' '.join(targets)}".strip())
+    return _link_route_page(url, page, user_hints, msg_id)
+
+
+def _source_label(src):
+    if src.get("label"):
+        return src["label"]
+    size = f" ({_human_size(src['size'])})" if src.get("size") else ""
+    return f"🎞 {src.get('name') or src.get('host') or '?'}{size} — {src.get('service') or ''}"
+
+
+def _offer_files(files, context_text, user_hints, msg_id, origin_url, intro="📁 Nel link"):
+    """Videos among the resolved files: none → say why; one → go on; several → ask."""
+    videos = [f for f in files if file_name_kind(f.get("name")) in ("video", None)]
+    if not videos:
+        kinds = {file_name_kind(f.get("name")) for f in files}
+        service = files[0].get("service") if files else "?"
+        if "archive" in kinds:
+            reason = "c'è solo un archivio compresso (zip/rar/7z): per ora non lo apro, perché dentro potrebbe esserci di tutto. Mandami il file video."
+        elif "executable" in kinds:
+            reason = "c'è un programma o uno script, non un video: non lo scarico."
+        else:
+            reason = "non ci trovo file video."
+        log.info(f"  link: no video among files={len(files)} kinds={sorted(k or '-' for k in kinds)}")
+        return _edit_or_send(msg_id, f"🛑 Da <b>{html.escape(service or '?')}</b> non scarico niente: {reason}")
+    if len(videos) == 1:
+        return _offer_file(videos[0], user_hints, context_text, msg_id, origin_url=origin_url)
+    sources = [{"kind": "file", "file": f, "label": _source_label(f)} for f in videos]
+    return _offer_sources(origin_url, sources, context_text, user_hints, msg_id,
+                          intro=f"{intro} ci sono {len(videos)} video")
+
+
+def _offer_sources(url, sources, context_text, user_hints, msg_id, intro):
+    key = _link_hash(url)
+    requests_state = load_requests()
+    requests_state.setdefault("pending_links", {})[key] = {
+        "sources": sources[:_LINK_MAX_CANDIDATES],
+        "post_text": context_text,
+        "user_hints": user_hints,
+        "origin_url": url,
+        "ts": datetime.now().isoformat(),
+    }
+    save_requests(requests_state)
+    rows = [[{"text": s["label"][:60], "callback_data": f"link_src:{key}:{i}"}]
+            for i, s in enumerate(sources[:_LINK_MAX_CANDIDATES])]
+    rows.append([{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}])
+    return _edit_or_send(msg_id, f"{intro}. Quale prendo?", reply_markup={"inline_keyboard": rows})
+
+
+def do_link_source(key, index, msg_id=None):
+    """Queue worker: the file or video Valerio picked from a list."""
+    entry = load_requests().get("pending_links", {}).get(key)
+    sources = (entry or {}).get("sources") or []
+    if not (0 <= index < len(sources)):
+        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
+    _drop_pending_link(key)
+    src = sources[index]
+    hints = entry.get("user_hints") or []
+    context = entry.get("post_text") or ""
+    try:
+        if src["kind"] == "youtube":
+            return _link_route_youtube(src["url"], hints, context, msg_id)
+        return _offer_file(src["file"], hints, context, msg_id, origin_url=entry.get("origin_url") or "")
+    except ResolverError as e:
+        _edit_or_send(msg_id, _resolver_text(e))
+    except YoutubeError as e:
+        _edit_or_send(msg_id, f"📺 Non scarico questo video YouTube: {e.text}")
+    except UnsafeLinkError:
+        _edit_or_send(msg_id, "🛑 Ho bloccato il link: punta a un indirizzo interno o non pubblico.")
+    except Exception as e:
+        log.warning(f"  link: source failed: {type(e).__name__}: {e}")
+        _edit_or_send(msg_id, "❌ Non riesco ad aprire questo file. Riprova più tardi.")
+
+
+def _film_hints_for_file(fc, user_hints, extra_page=None):
+    if user_hints:
+        return user_hints, False
+    if fc.get("title_hint"):
+        hints = guess_films_from_text(fc["title_hint"]) or [{"title": fc["title_hint"], "year": fc.get("year_hint")}]
+        return (identify_film_in_filename(fc.get("name"))[0] or []) + hints, False
+    if fc.get("method") == "youtube":
+        return youtube_title_hints(fc.get("name")), False
+    return identify_film_in_filename(fc.get("name"))
+
+
+_YOUTUBE_TITLE_NOISE_RE = re.compile(
+    r"\b(full|complete|entire|whole)\s+(movie|film)\b|\bfilm\s+complet[oa]\b|\bpel[ií]cula\s+completa\b|"
+    r"\bfilm\s+intero\b|\b(hd|4k|1080p|720p|restored|restaurato|remastered|sub\s*ita|eng\s*subs?)\b",
+    re.IGNORECASE)
+
+
+def youtube_title_hints(title):
+    """'Nosferatu (1922) - Full Movie [HD]' → [{'title': 'Nosferatu', 'year': 1922}]."""
+    if not title:
+        return []
+    year = re.search(r"\b(19[0-9]{2}|20[0-9]{2})\b", title)
+    text = re.sub(r"[\[(][^\])]*[\])]", " ", title)
+    text = _YOUTUBE_TITLE_NOISE_RE.sub(" ", text)
+    text = re.split(r"\s[-|–—:]\s|\|", text)[0]
+    text = re.sub(r"\b(19|20)\d{2}\b", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -|–—:,.")
+    return [{"title": text, "year": int(year.group(1)) if year else None}] if len(text) >= 2 else []
+
+
+def _offer_file(fc, user_hints, context_text, msg_id, origin_url, extra_page=None):
+    """Checks + film identification for one file, then download or ask."""
+    fill_file_details(fc)
+    verdict, problems = review_file(fc)
+    if verdict == "reject":
+        reasons = "\n".join(f"• {p[1]}" for p in problems if p[2] == "reject")
+        return _edit_or_send(msg_id, f"🛑 Non scarico <code>{html.escape(fc.get('name') or '?')}</code> "
+                                     f"da <b>{html.escape(fc.get('service') or '?')}</b>:\n{reasons}")
+    hints, is_series = _film_hints_for_file(fc, user_hints, extra_page)
+    if is_series:
+        return _edit_or_send(msg_id, "📺 Il file sembra un episodio di una serie: per ora dai link scarico solo film.")
+    candidates, confident = match_films_on_tmdb(hints[:1]) if hints else ([], False)
+    if not confident and len(hints) > 1:
+        candidates, confident = match_films_on_tmdb(hints[1:2])
+    context_page = extra_page or (_text_page(context_text) if context_text else None)
+    if not confident and context_page and not user_hints:
+        # The file name is not enough: the post, page or video description may name the film.
+        ctx_hints, ctx_tmdb, ctx_imdb, _ = identify_film_in_page(context_page, origin_url)
+        ctx_candidates, ctx_confident = match_films_on_tmdb(ctx_hints, ctx_tmdb, ctx_imdb)
+        if ctx_confident or not candidates:
+            candidates, confident = ctx_candidates, ctx_confident
+        else:
+            candidates += [c for c in ctx_candidates if all(x["tmdb_id"] != c["tmdb_id"] for x in candidates)]
+            candidates = candidates[:_LINK_MAX_CANDIDATES]
+    if not candidates:
+        what = (f"È un file video (<code>{html.escape(fc['name'])}</code>), ma dal nome non capisco che film è."
+                if fc.get("name") else "È un file video, ma non capisco che film è.")
+        return _link_not_understood(msg_id, origin_url, what)
+
+    key = _link_hash(fc.get("ref") or fc.get("url") or fc.get("name") or origin_url)
+    requests_state = load_requests()
+    requests_state.setdefault("pending_links", {})[key] = {
+        "file": fc,
+        "candidates": candidates,
+        "warnings": [p[1] for p in problems],
+        "ts": datetime.now().isoformat(),
+    }
+    save_requests(requests_state)
+    summary = _file_summary(fc)
+    if confident and verdict == "ok":
+        _edit_or_send(msg_id, f"🎬 <b>{html.escape(_film_label(candidates[0]))}</b>\n{summary}\n⬇️ Lo scarico in libreria…")
+        return do_link_download(key, candidates[0]["tmdb_id"], msg_id=msg_id)
+    warnings = "".join(f"\n⚠️ {p[1]}" for p in problems)
+    question = ("Scarico questo film?" if confident else "Di che film si tratta? Scarico solo dopo la tua scelta.")
+    rows = [[{"text": f"⬇️ Scarica: {_film_label(c)}"[:60], "callback_data": f"link_pick:{key}:{c['tmdb_id']}"}]
+            for c in candidates]
+    rows.append([{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}])
+    _edit_or_send(msg_id, f"🔎 Prima di scaricare, controlla:\n{summary}{warnings}\n\n{question}",
+                  reply_markup={"inline_keyboard": rows})
+
+
+def _file_summary(fc):
+    lines = [f"📦 Da: <b>{html.escape(fc.get('service') or '?')}</b>"]
+    if fc.get("method") == "youtube":
+        lines.append(f"📺 {html.escape(fc.get('name') or '')}")
+        lines.append(f"⏱ {_format_duration(fc.get('duration') or 0)} · 🖥 {fc.get('height') or '?'}p")
+    else:
+        lines.append(f"📄 <code>{html.escape(fc.get('name') or '?')}</code>")
+        lines.append(f"💾 {_human_size(fc['size']) if fc.get('size') else 'dimensione sconosciuta'}")
+    return "\n".join(lines)
+
+# --- download, quarantine, checks, install ----------------------------------------
 
 def _link_staging_dir():
-    """Download next to the library (same volume: the final move is a rename,
-    and multi-GB files don't fill the container's /tmp)."""
+    """Quarantine next to the library (same volume: the final move is a rename,
+    and multi-GB files don't fill the container's /tmp). Nothing in it is ever
+    executed, and Emby/Radarr ignore the hidden folder."""
     staging = os.path.join(CERCA_DOWNLOAD_DIR, ".hal-incoming")
     try:
         os.makedirs(staging, exist_ok=True)
@@ -7459,59 +8204,242 @@ def _link_staging_dir():
         return None
 
 
-def _looks_like_video(path):
-    """Reject HTML error/login pages saved by mistake (common with share links)."""
+def download_mega(url, dest_dir, runner=None):
+    """MEGA decrypts client side: megadl (megatools) does it. Returns the file path."""
+    import subprocess
+    runner = runner or subprocess.run
     try:
-        with open(path, "rb") as f:
-            head = f.read(512).lstrip().lower()
+        proc = runner(["megadl", "--no-progress", "--path", dest_dir, url],
+                      capture_output=True, text=True, timeout=6 * 3600)
+    except FileNotFoundError:
+        raise ResolverError("mega_tools", "MEGA")
+    if proc.returncode != 0:
+        err = (proc.stderr or "").lower()
+        raise ResolverError("quota" if "quota" in err or "bandwidth" in err else
+                            "not_found" if "not found" in err or "enoent" in err else "refused", "MEGA")
+    files = [os.path.join(dest_dir, n) for n in os.listdir(dest_dir) if os.path.isfile(os.path.join(dest_dir, n))]
+    if not files:
+        raise ResolverError("refused", "MEGA")
+    return max(files, key=os.path.getsize)
+
+
+def _download_to_quarantine(fc, tmp_dir, progress):
+    """Fetch the file into `tmp_dir`; returns its path. Size-capped for HTTP."""
+    method = fc.get("method")
+    if method == "youtube":
+        return download_youtube(fc["ref"], tmp_dir)
+    if method == "mega":
+        path = download_mega(fc["ref"], tmp_dir)
+        fc["name"] = clean_file_name(os.path.basename(path))
+        return path
+    url = fc_direct_url(fc)
+    ext = os.path.splitext(fc.get("name") or "")[1].lower()
+    path = os.path.join(tmp_dir, "movie" + (ext if ext in _LINK_VIDEO_EXTS else ".bin"))
+    declared = fc.get("size")
+    limit = min(LINK_MAX_DOWNLOAD_BYTES, int(declared * 1.01) + 1024 * 1024) if declared else LINK_MAX_DOWNLOAD_BYTES
+    return stream_download(url, path, limit, headers=fc.get("headers"), progress_cb=progress)
+
+
+def verify_downloaded_video(path, fc, probe_runner=None):
+    """Checks after the download. Returns the duration in seconds; raises
+    LinkCheckError naming the failed check."""
+    if fc.get("method") == "mega" and file_name_kind(fc.get("name")) != "video":
+        raise LinkCheckError("file_name", "il file arrivato da MEGA non è un video "
+                                          f"({html.escape(fc.get('name') or '?')}).")
+    size = os.path.getsize(path)
+    if size > LINK_MAX_DOWNLOAD_BYTES:
+        raise LinkCheckError("size", f"è troppo grande ({_human_size(size)}).")
+    magic = detect_video_magic(path)
+    if not magic and fc.get("method") != "youtube":
+        raise LinkCheckError("magic", "il contenuto non è un video MKV, MP4 o AVI (i primi byte non tornano).")
+    media = probe_media(path, runner=probe_runner)
+    if not media["has_video"]:
+        raise LinkCheckError("ffprobe", "ffprobe non trova nessuna traccia video.")
+    log.info(f"  link: verified host={fc.get('host')} size={size} magic={magic} duration={media['duration']}")
+    return media["duration"] or 0
+
+
+def do_link_download(key, tmdb_id, msg_id=None):
+    """Queue worker: download into quarantine, check, then install in the library."""
+    entry = load_requests().get("pending_links", {}).get(key)
+    if not entry or "file" not in entry:
+        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
+    film = next((c for c in entry["candidates"] if c["tmdb_id"] == tmdb_id), None)
+    if not film:
+        return _edit_or_send(msg_id, "⚠️ Film non valido. Incollami di nuovo il link.")
+    fc = entry["file"]
+    label = _film_label(film)
+    folder, already_in_library = _radarr_movie_folder(tmdb_id)
+    if already_in_library:
+        _drop_pending_link(key)
+        return _edit_or_send(msg_id, f"✅ <b>{html.escape(label)}</b> è già in libreria: non lo riscarico.")
+
+    tmp_dir = tempfile.mkdtemp(prefix="link_", dir=_link_staging_dir())
+    keep_quarantine = False
+    head = f"⬇️ Scarico <b>{html.escape(label)}</b>\n{_file_summary(fc)}"
+    last_edit = [0.0]
+
+    def progress(downloaded, total):
+        if not msg_id or time.time() - last_edit[0] < 5:
+            return
+        last_edit[0] = time.time()
+        bar = (f"{_progress_bar(downloaded, total)}\n{_human_size(downloaded)} / {_human_size(total)}"
+               if total else _human_size(downloaded))
+        tg_edit_message(msg_id, f"{head}\n{bar}")
+
+    try:
+        _edit_or_send(msg_id, f"{head}\n⏳ Inizio…")
+        log.info(f"  link: download start host={fc.get('host')} service={fc.get('service')} size={fc.get('size')}")
+        path = _download_to_quarantine(fc, tmp_dir, progress)
+        _edit_or_send(msg_id, f"🔍 Controllo il file di <b>{html.escape(label)}</b>…")
+        duration = verify_downloaded_video(path, fc)
+        if duration < LINK_MIN_FILM_SECONDS:
+            requests_state = load_requests()
+            pending = requests_state.setdefault("pending_links", {}).get(key)
+            if pending is not None:
+                pending.update(quarantine=path, tmp_dir=tmp_dir, tmdb_id=tmdb_id, folder=folder)
+                save_requests(requests_state)
+                keep_quarantine = True
+            rows = [[{"text": "📥 Mettilo in libreria", "callback_data": f"link_keep:{key}:{tmdb_id}"}],
+                    [{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}]]
+            return _edit_or_send(msg_id, f"⚠️ <b>{html.escape(label)}</b>: il video dura solo "
+                                         f"{_format_duration(duration)}, poco per un film.\n"
+                                         f"È fermo in quarantena, non in libreria. Lo tengo?",
+                                 reply_markup={"inline_keyboard": rows})
+        _finish_link_install(key, entry, film, folder, path, tmp_dir, msg_id)
+    except LinkCheckError as e:
+        log.warning(f"  link: check failed check={e.check} host={fc.get('host')}")
+        _edit_or_send(msg_id, f"🛑 Non ho messo <b>{html.escape(label)}</b> in libreria: controllo "
+                              f"<b>{e.check}</b> fallito, {e.text}\nHo cancellato il file scaricato.")
+    except ResolverError as e:
+        log.warning(f"  link: download refused service={e.service} code={e.code}")
+        _edit_or_send(msg_id, f"❌ Non ho scaricato <b>{html.escape(label)}</b>.\n" + _resolver_text(e))
+    except UnsafeLinkError as e:
+        log.warning(f"  link: download blocked reason={e.reason}")
+        _edit_or_send(msg_id, f"🛑 Non ho scaricato <b>{html.escape(label)}</b>: il link porta a un indirizzo "
+                              f"interno o non pubblico.")
+    except Exception as e:
+        log.warning(f"  link: download failed host={fc.get('host')}: {type(e).__name__}: {e}")
+        _edit_or_send(
+            msg_id,
+            f"❌ Non sono riuscito a scaricare <b>{html.escape(label)}</b>.\n"
+            f"Dettagli: <code>{html.escape(str(e.__cause__ or e))[:200]}</code>\n"
+            f"👉 Controlla che il link funzioni anche senza login, oppure prova /scarica {html.escape(film['title'])}.")
+    finally:
+        if not keep_quarantine:
+            _clean_quarantine(tmp_dir)
+
+
+def _clean_quarantine(tmp_dir):
+    if not tmp_dir:
+        return
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    try:
+        # Leave no empty helper folder in the library for Emby/Radarr to list.
+        os.rmdir(os.path.dirname(tmp_dir))
     except OSError:
-        return False
-    return bool(head) and not head.startswith((b"<!doctype", b"<html", b"<?xml", b"{"))
+        pass
 
 
-def _drop_pending_link(key):
-    rs = load_requests()
-    rs.get("pending_links", {}).pop(key, None)
-    save_requests(rs)
+def _finish_link_install(key, entry, film, folder, path, tmp_dir, msg_id):
+    label = _film_label(film)
+    mkv_path = path
+    if not path.lower().endswith(".mkv"):
+        _edit_or_send(msg_id, f"🔄 Converto in MKV (senza ricodificare) <b>{html.escape(label)}</b>…")
+        mkv_path = remux_to_mkv(path, os.path.join(tmp_dir, "final.mkv"))
+    final_path = install_to_library(mkv_path, film["title"], film.get("year"), folder_name=folder)
+    saved_subs = _save_link_subtitles(entry["file"].get("subtitles") or [], final_path, tmp_dir)
+    _drop_pending_link(key)
+    log.info(f"  link: installed tmdb={film['tmdb_id']} subtitles={len(saved_subs)}")
+    subs_line = f"💬 Ho salvato anche i sottotitoli: {', '.join(saved_subs)}.\n" if saved_subs else ""
+    _edit_or_send(
+        msg_id,
+        f"✅ <b>{html.escape(label)}</b> è in libreria.\n"
+        f"📁 <code>{html.escape(final_path)}</code>\n"
+        f"{subs_line}"
+        f"Lo trovi su Emby. I sottotitoli italiani mancanti li cerco al prossimo giro.")
+
+
+def do_link_install(key, tmdb_id, msg_id=None):
+    """Queue worker: Valerio kept a short video that was waiting in quarantine."""
+    entry = load_requests().get("pending_links", {}).get(key)
+    if not entry or not entry.get("quarantine") or not os.path.isfile(entry["quarantine"]):
+        return _edit_or_send(msg_id, "⚠️ Il file non è più in quarantena. Incollami di nuovo il link.")
+    film = next((c for c in entry["candidates"] if c["tmdb_id"] == tmdb_id), None)
+    if not film:
+        return _edit_or_send(msg_id, "⚠️ Film non valido. Incollami di nuovo il link.")
+    try:
+        _finish_link_install(key, entry, film, entry.get("folder"), entry["quarantine"], entry["tmp_dir"], msg_id)
+    except Exception as e:
+        log.warning(f"  link: install failed: {type(e).__name__}: {e}")
+        _edit_or_send(msg_id, f"❌ Non sono riuscito a metterlo in libreria: <code>{html.escape(str(e))[:200]}</code>")
+    finally:
+        _clean_quarantine(entry["tmp_dir"])
+
+
+def _save_link_subtitles(subtitles, video_path, tmp_dir):
+    """Subtitles that came with the film (same folder) saved next to it as
+    <video>.<lang>.srt|ass. Best effort: a failure never undoes the film."""
+    saved = []
+    base = os.path.splitext(video_path)[0]
+    for sub in subtitles:
+        try:
+            if file_name_kind(sub.get("name")) != "subtitle":
+                continue
+            url = fc_direct_url(sub)
+            ext = os.path.splitext(sub["name"])[1].lower()
+            tmp_path = os.path.join(tmp_dir, "sub" + ext)
+            stream_download(url, tmp_path, LINK_SUBTITLE_MAX_BYTES, headers=sub.get("headers"))
+            lang = _subtitle_lang(sub["name"], tmp_path)
+            dest = f"{base}.{lang}{ext}"
+            if os.path.exists(dest):
+                continue
+            shutil.move(tmp_path, dest)
+            saved.append(lang.upper())
+        except Exception as e:
+            log.warning(f"  link: subtitle not saved: {type(e).__name__}")
+    return saved
 
 
 def handle_link_callback(action, rest, cb_id, msg_id):
-    """Buttons of the direct-file flow: link_pick:<key>:<tmdb_id>,
-    link_src:<key>:<index> (which file of a post) and link_cancel:<key>."""
+    """Buttons: link_pick:<key>:<tmdb_id> (download as this film),
+    link_src:<key>:<index> (which file/video), link_keep:<key>:<tmdb_id> (keep a
+    short video from quarantine), link_cancel:<key>."""
     pieces = rest.split(":")
     key = pieces[0] if pieces else ""
-    if action == "link_src":
-        try:
-            index = int(pieces[1])
-        except (IndexError, ValueError):
-            tg_answer_callback(cb_id, "⚠️ Errore")
-            return
-        if key not in load_requests().get("pending_links", {}):
-            tg_answer_callback(cb_id, "⚠️ Richiesta scaduta")
-            return
-        tg_answer_callback(cb_id, "🔎 Guardo il file")
-        if msg_id:
-            tg_edit_message(msg_id, "🔎 Ok, guardo questo file e capisco che film è…")
-        download_queue.put({"type": "link_source", "key": key, "index": index, "msg_id": msg_id})
-        return
+    pending = load_requests().get("pending_links", {})
     if action == "link_cancel":
         tg_answer_callback(cb_id, "❌ Annullato")
+        entry = pending.get(key) or {}
+        _clean_quarantine(entry.get("tmp_dir"))
         _drop_pending_link(key)
         if msg_id:
-            tg_edit_message(msg_id, "❌ Ok, non scarico niente.")
+            tg_edit_message(msg_id, "❌ Ok, non scarico niente." + (" Ho cancellato il file in quarantena."
+                                                                   if entry.get("tmp_dir") else ""))
         return
     try:
-        tmdb_id = int(pieces[1])
+        number = int(pieces[1])
     except (IndexError, ValueError):
         tg_answer_callback(cb_id, "⚠️ Errore")
         return
-    if key not in load_requests().get("pending_links", {}):
+    if key not in pending:
         tg_answer_callback(cb_id, "⚠️ Richiesta scaduta")
         return
-    tg_answer_callback(cb_id, "⬇️ In coda")
-    if msg_id:
-        tg_edit_message(msg_id, "⬇️ Ok, lo scarico…")
-    download_queue.put({"type": "link_download", "key": key, "tmdb_id": tmdb_id, "msg_id": msg_id})
+    if action == "link_src":
+        tg_answer_callback(cb_id, "🔎 Guardo")
+        if msg_id:
+            tg_edit_message(msg_id, "🔎 Ok, controllo questo file e capisco che film è…")
+        download_queue.put({"type": "link_source", "key": key, "index": number, "msg_id": msg_id})
+    elif action == "link_keep":
+        tg_answer_callback(cb_id, "📥 Ok")
+        if msg_id:
+            tg_edit_message(msg_id, "📥 Ok, lo metto in libreria…")
+        download_queue.put({"type": "link_install", "key": key, "tmdb_id": number, "msg_id": msg_id})
+    else:
+        tg_answer_callback(cb_id, "⬇️ In coda")
+        if msg_id:
+            tg_edit_message(msg_id, "⬇️ Ok, lo scarico…")
+        download_queue.put({"type": "link_download", "key": key, "tmdb_id": number, "msg_id": msg_id})
 
 
 def do_retranslate(query, state, progress_msg_id=None):
@@ -8890,7 +9818,7 @@ def process_callbacks(state, excludes):
 
             # /cerca callbacks: result pick, back-to-list, grab confirm, cancel.
             # data format: `cerca_<action>:<film_hash>[:<result_idx>]`.
-            if action in ("link_pick", "link_src", "link_cancel"):
+            if action in ("link_pick", "link_src", "link_cancel", "link_keep"):
                 handle_link_callback(action, data.partition(":")[2], cb_id, msg_id)
                 continue
 
@@ -10268,6 +11196,9 @@ def _process_queue_job(job, state):
     elif job_type == "link_source":
         log.info(f"  Queue: link_source key={job['key']} index={job['index']}")
         do_link_source(job["key"], job["index"], msg_id=job.get("msg_id"))
+    elif job_type == "link_install":
+        log.info(f"  Queue: link_install key={job['key']} tmdb_id={job['tmdb_id']}")
+        do_link_install(job["key"], job["tmdb_id"], msg_id=job.get("msg_id"))
     elif job_type == "cleanup":
         msg_id = job.get("msg_id")
         log.info("  Queue: cleanup placeholders")

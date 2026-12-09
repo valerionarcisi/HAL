@@ -130,9 +130,11 @@ Type `@<bot_username> <text>` in **any** Telegram chat (not just HAL's own) to g
 Paste a link in HAL's chat (no command needed) and HAL works out which film it is and gets it onto the NAS:
 
 - **A page that names a film** (an X post, a review, an IMDb / Letterboxd / Wikipedia card) or a **torrent/magnet** → HAL finds the film on TMDb and opens the usual `/scarica` release list from Radarr.
-- **A video file** (direct `.mkv`/`.mp4` link, Dropbox or Google Drive share, an archive.org item) → HAL downloads it, remuxes it to MKV and installs it in the Radarr folder `/media/films/<Title (Year)>/`.
+- **A video file on a file-sharing service** → HAL downloads it, remuxes it to MKV and installs it in the Radarr folder `/media/films/<Title (Year)>/`. Supported: Google Drive (files and folders, `.srt` kept next to the film), Dropbox, OneDrive / 1drv.ms, MEGA (via `megadl`), MediaFire, pixeldrain, gofile, WeTransfer, archive.org and direct `.mkv/.mp4/.avi/.m4v/.mov` links. On any other site HAL looks for a video on the page (one hop) and asks before downloading; if there is none it names the service it can't download from.
+- **A YouTube link** → a full film (over ~40 minutes, not live, not a trailer) is downloaded with yt-dlp like any other file; a trailer, review or clip offers "🔎 Cerca su Radarr"; a playlist or channel asks which single video.
+- **Short links** (t.co, bit.ly, …) are expanded first, also inside X posts. An X post that links to files gets the file, not Radarr; several files → HAL asks which one.
 
-Google Drive folders work too (pasted or linked from a post): HAL lists them, downloads the video and keeps any `.srt` next to it. An X post that links to a video file (Drive, Dropbox, direct link, archive.org) gets the file downloaded; if the post links to several files, HAL asks which one.
+Safety: HAL only opens public http(s) addresses (never the home network or NAS containers, checked again after every redirect), refuses executables, double extensions and archives, and checks type, size and free disk before downloading. Anything odd (small file, unknown type, unknown site) is shown with "⬇️ Scarica" / "❌ Annulla" first. Downloads land in a quarantine folder and reach the library only after the first bytes and `ffprobe` confirm a real video; anything shorter than 20 minutes waits for your OK.
 
 If the film is unclear or several films fit, HAL asks with buttons and downloads nothing until you pick. You can add the title after the link to help it: `https://… Il sorpasso 1962`.
 

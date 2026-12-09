@@ -84,6 +84,7 @@ These are non-negotiable. If you are about to do any of these, stop and ask.
 - **Never depend on a non-stdlib library in tests.** Tests run with `python3 -m unittest` and nothing else.
 - **Never commit `secrets/` or anything inside it.** The directory holds yt-dlp cookies and any other private credentials, and is `.gitignore`'d. Code references the cookies file via `YT_COOKIES_FILE` (default `/config/secrets/yt_cookies.txt`); the path must remain configurable via env var so dev machines without cookies still work.
 - **Never re-encode video in the `/cerca` pipeline.** The pipeline only **remuxes** (`ffmpeg -c copy`) downloaded sources into MKV. Re-encoding takes minutes-to-hours and CPU we do not have; if a source is unplayable, the bot reports it and the user picks another result.
+- **Never open a pasted link without the safety layer.** Every request a link causes goes through `safe_urlopen` / `check_url_safe` (public http(s) only, re-checked on every redirect, max 5); every file goes through `review_file` before download, into the `.hal-incoming` quarantine, and through `verify_downloaded_video` before the library. Never extract archives, never execute anything downloaded, never log full download URLs (they carry tokens).
 
 ---
 

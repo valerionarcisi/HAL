@@ -13,6 +13,7 @@ import io
 import zipfile
 import urllib.request
 import urllib.error
+import urllib.response
 import json
 from unittest.mock import patch
 
@@ -6986,46 +6987,6 @@ class TestExtractLink(unittest.TestCase):
         self.assertEqual(hal.extract_link(""), (None, ""))
 
 
-class TestClassifyLink(unittest.TestCase):
-    def test_magnet(self):
-        self.assertEqual(hal.classify_link("magnet:?xt=urn:btih:abc"), "torrent")
-
-    def test_torrent_file(self):
-        self.assertEqual(hal.classify_link("https://t.org/dl/Film.2001.torrent"), "torrent")
-
-    def test_archive_item(self):
-        self.assertEqual(hal.classify_link("https://archive.org/details/night_of_the_living_dead"), "archive")
-
-    def test_x_post(self):
-        self.assertEqual(hal.classify_link("https://x.com/criterion/status/123"), "x")
-        self.assertEqual(hal.classify_link("https://twitter.com/criterion/status/123"), "x")
-
-    def test_x_profile_is_a_page(self):
-        self.assertEqual(hal.classify_link("https://x.com/criterion"), "page")
-
-    def test_direct_video(self):
-        self.assertEqual(hal.classify_link("https://cdn.example.com/Film%20(1999).MKV?token=1"), "direct")
-
-    def test_generic_page(self):
-        self.assertEqual(hal.classify_link("https://www.imdb.com/title/tt0083658/"), "page")
-
-
-class TestNormalizeDownloadUrl(unittest.TestCase):
-    def test_dropbox_forces_download(self):
-        out = hal.normalize_download_url("https://www.dropbox.com/s/abc/film.mkv?dl=0")
-        self.assertIn("dl=1", out)
-        self.assertNotIn("dl=0", out)
-
-    def test_google_drive_view_link(self):
-        out = hal.normalize_download_url("https://drive.google.com/file/d/AbC_123/view?usp=sharing")
-        self.assertTrue(out.startswith("https://drive.usercontent.google.com/download?"))
-        self.assertIn("id=AbC_123", out)
-
-    def test_other_links_unchanged(self):
-        url = "https://example.com/film.mp4"
-        self.assertEqual(hal.normalize_download_url(url), url)
-
-
 class TestParseUserHint(unittest.TestCase):
     def test_title_and_year(self):
         self.assertEqual(hal.parse_user_hint("Il sorpasso 1962"), [{"title": "Il sorpasso", "year": 1962}])
@@ -7229,214 +7190,6 @@ class TestMatchFilmsOnTmdb(unittest.TestCase):
         self.assertEqual(hal.match_films_on_tmdb([], search=lambda *a, **k: []), ([], False))
 
 
-class _LinkFlowFixture(unittest.TestCase):
-    def setUp(self):
-        self._orig = {k: getattr(hal, k) for k in [
-            "TMDB_API_KEY", "RADARR_URL", "RADARR_API_KEY", "CERCA_DOWNLOAD_DIR",
-            "tg_send", "tg_edit_message", "tg_answer_callback", "load_requests", "save_requests",
-            "tmdb_search_movies", "tmdb_get_movie_details", "do_scarica_releases", "probe_link",
-            "fetch_x_post", "resolve_short_link", "find_download_sources",
-            "ask_llm_for_films", "remux_to_mkv"]}
-        hal.TMDB_API_KEY = "key"
-        hal.RADARR_URL = ""
-        hal.RADARR_API_KEY = ""
-        self.tmp = tempfile.mkdtemp()
-        hal.CERCA_DOWNLOAD_DIR = os.path.join(self.tmp, "films")
-        self.sent, self.edited, self.releases = [], [], []
-        self.requests = {}
-        hal.tg_send = lambda t, **k: (self.sent.append((t, k)), {"ok": True, "result": {"message_id": 7}})[1]
-        hal.tg_edit_message = lambda mid, t, **k: self.edited.append((mid, t, k))
-        hal.tg_answer_callback = lambda cb, text="": None
-        hal.load_requests = lambda: json.loads(json.dumps(self.requests))
-        hal.save_requests = lambda r: self.requests.update(json.loads(json.dumps(r))) or self.requests.update({})
-        hal.tmdb_get_movie_details = lambda tmdb_id: {"runtime_min": 100, "director": "Someone"}
-        hal.do_scarica_releases = lambda film_hash, tmdb_id, progress_msg_id=None, cerca_fallback=None: \
-            self.releases.append((film_hash, tmdb_id))
-        hal.ask_llm_for_films = lambda text, opener=None: []
-        hal.resolve_short_link = lambda url, opener=None: url
-        while not hal.download_queue.empty():
-            hal.download_queue.get_nowait()
-
-    def tearDown(self):
-        for k, v in self._orig.items():
-            setattr(hal, k, v)
-        shutil.rmtree(self.tmp, ignore_errors=True)
-        while not hal.download_queue.empty():
-            hal.download_queue.get_nowait()
-
-    def last_text(self):
-        return (self.edited[-1][1] if self.edited else self.sent[-1][0])
-
-
-class TestDoLinkRouting(_LinkFlowFixture):
-    def test_page_with_one_film_goes_to_radarr_release_list(self):
-        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
-                                      "html": "<title>Heat (1995) recensione</title>"}
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
-        hal.do_link("https://blog.example/heat", progress_msg_id=7)
-        self.assertEqual(self.releases[0][1], 949)
-        film_hash = self.releases[0][0]
-        self.assertIn(f"candidates:{film_hash}", self.requests["pending_radarr"])
-
-    def test_ambiguous_page_asks_with_buttons_and_downloads_nothing(self):
-        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
-                                      "html": "<title>Tony (2010)</title>"}
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(1, "Tony", 2010), _cand(2, "Tony", 2009)]
-        hal.do_link("https://blog.example/tony", progress_msg_id=7)
-        self.assertEqual(self.releases, [])
-        markup = self.edited[-1][2]["reply_markup"]["inline_keyboard"]
-        self.assertTrue(markup[0][0]["callback_data"].startswith("radarr_pick:"))
-        self.assertEqual(markup[-1][0]["text"], "❌ Annulla")
-
-    def test_unknown_page_explains_how_to_help(self):
-        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
-                                      "html": "<title>Bando corti 2027</title>"}
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: []
-        hal.do_link("https://regione.example/bando", progress_msg_id=7)
-        self.assertEqual(self.releases, [])
-        self.assertIn("non scarico niente", self.last_text())
-        self.assertIn("/segui", self.last_text())
-
-    def test_text_next_to_link_wins(self):
-        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
-                                      "html": "<title>Altro film (1999)</title>"}
-        seen = []
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: (seen.append((q, year)), [_cand(3, "Il sorpasso", 1962)])[1]
-        hal.do_link("https://blog.example/x Il sorpasso 1962", progress_msg_id=7)
-        self.assertEqual(seen[0], ("Il sorpasso", 1962))
-        self.assertEqual(self.releases[0][1], 3)
-
-    def test_x_post_is_read_via_oembed(self):
-        hal.fetch_x_post = lambda url: {"text": "Finalmente in sala il nuovo Wenders, Perfect Days", "links": []}
-        hal.ask_llm_for_films = lambda text, opener=None: (
-            [{"title": "Perfect Days", "year": 2023}] if "Wenders" in text else [])
-        hal.probe_link = lambda url: self.fail("x.com pages need JS, use oEmbed")
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(976893, "Perfect Days", 2023)]
-        hal.do_link("https://x.com/someone/status/123", progress_msg_id=7)
-        self.assertEqual(self.releases[0][1], 976893)
-
-    def test_unreadable_x_post(self):
-        hal.fetch_x_post = lambda url: {"text": "", "links": []}
-        hal.do_link("https://x.com/someone/status/123", progress_msg_id=7)
-        self.assertIn("post", self.last_text())
-        self.assertEqual(self.releases, [])
-
-    def test_magnet_goes_to_radarr(self):
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
-        hal.do_link("magnet:?xt=urn:btih:abc&dn=Heat.1995.1080p.BluRay.x264", progress_msg_id=7)
-        self.assertEqual(self.releases[0][1], 949)
-
-    def test_direct_file_with_unclear_name_asks_before_downloading(self):
-        hal.probe_link = lambda url: {"kind": "direct", "final_url": url, "filename": "Tony.mkv",
-                                      "size": 10, "html": None}
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(1, "Tony", 2010), _cand(2, "Tony", 2009)]
-        with patch.object(hal, "do_link_download", side_effect=AssertionError("must ask first")):
-            hal.do_link("https://cdn.example/Tony.mkv", progress_msg_id=7)
-        markup = self.edited[-1][2]["reply_markup"]["inline_keyboard"]
-        self.assertTrue(markup[0][0]["callback_data"].startswith("link_pick:"))
-        self.assertEqual(len(self.requests["pending_links"]), 1)
-
-    def test_direct_file_with_clear_name_downloads(self):
-        hal.probe_link = lambda url: {"kind": "direct", "final_url": url, "filename": "Heat.1995.mkv",
-                                      "size": 10, "html": None}
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
-        calls = []
-        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
-            hal.do_link("https://cdn.example/Heat.1995.mkv", progress_msg_id=7)
-        self.assertEqual(calls, [949])
-
-    def test_direct_url_answering_with_page_uses_name_in_url(self):
-        hal.probe_link = lambda url: {"kind": "page", "final_url": url, "filename": None, "size": None,
-                                      "html": "<html>Dropbox</html>"}
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
-        calls = []
-        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
-            hal.do_link("https://www.dropbox.com/s/abc/Heat.1995.mkv?dl=0", progress_msg_id=7)
-        self.assertEqual(calls, [949])
-
-    def test_archive_item_title_with_year(self):
-        item = {"title": "A Trip To The Moon (1902)", "year": 2025,
-                "file_name": "A Trip To The Moon (1902).mp4", "size": 5}
-        seen = []
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: (seen.append((q, year)), [_cand(775, "A Trip to the Moon", 1902)])[1]
-        with patch.object(hal, "_archive_item", return_value=item), \
-             patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: seen.append(tmdb_id)):
-            hal.do_link("https://archive.org/details/a-trip-to-the-moon", progress_msg_id=7)
-        self.assertEqual(seen, [("A Trip To The Moon", 1902), 775])
-
-    def test_episode_file_is_refused(self):
-        hal.probe_link = lambda url: {"kind": "direct", "final_url": url, "filename": "Show.S01E01.mkv",
-                                      "size": 10, "html": None}
-        hal.do_link("https://cdn.example/Show.S01E01.mkv", progress_msg_id=7)
-        self.assertIn("serie", self.last_text())
-
-    def test_site_down_but_title_given_still_works(self):
-        def boom(url):
-            raise urllib.error.URLError("dns")
-        hal.probe_link = boom
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(3, "Il sorpasso", 1962)]
-        hal.do_link("https://down.example/p Il sorpasso 1962", progress_msg_id=7)
-        self.assertEqual(self.releases[0][1], 3)
-
-    def test_network_error_is_reported(self):
-        def boom(url):
-            raise urllib.error.URLError("dns")
-        hal.probe_link = boom
-        hal.do_link("https://down.example/p", progress_msg_id=7)
-        self.assertIn("Non riesco ad aprire il link", self.last_text())
-
-
-class TestDoLinkDownload(_LinkFlowFixture):
-    def _pending(self, filename="Heat.1995.mp4"):
-        self.requests["pending_links"] = {"k1": {"file_url": "https://cdn.example/f", "filename": filename,
-                                                 "size": 4, "candidates": [_cand(949, "Heat", 1995)]}}
-
-    def _serve(self, body):
-        return patch.object(hal.urllib.request, "urlopen",
-                            side_effect=lambda req, timeout=60: _FakeResponse(body, {"Content-Length": str(len(body))}))
-
-    def test_downloads_remuxes_and_installs(self):
-        self._pending()
-
-        def fake_remux(src, dest, runner=None):
-            shutil.move(src, dest)
-            return dest
-        hal.remux_to_mkv = fake_remux
-        with self._serve(b"\x00\x00\x00\x18ftypmp42"):
-            hal.do_link_download("k1", 949, msg_id=7)
-        final = os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)", "Heat (1995).mkv")
-        self.assertTrue(os.path.isfile(final))
-        self.assertIn("è in libreria", self.last_text())
-        self.assertNotIn("k1", self.requests["pending_links"])
-        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, ".hal-incoming")))
-
-    def test_html_instead_of_video_is_rejected(self):
-        self._pending("Heat.1995.mkv")
-        with self._serve(b"<!DOCTYPE html><html>login</html>"):
-            hal.do_link_download("k1", 949, msg_id=7)
-        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)")))
-        self.assertIn("Non sono riuscito", self.last_text())
-
-    def test_uses_radarr_folder_and_skips_films_already_there(self):
-        self._pending("Heat.1995.mkv")
-        with patch.object(hal, "_radarr_movie_folder", return_value=("Heat (1995)", True)), \
-             patch.object(hal, "download_archive_org", side_effect=AssertionError("no download")):
-            hal.do_link_download("k1", 949, msg_id=7)
-        self.assertIn("già in libreria", self.last_text())
-
-    def test_installs_into_radarr_folder_name(self):
-        self._pending("Heat.1995.mkv")
-        with patch.object(hal, "_radarr_movie_folder", return_value=("Heat Radarr Name (1995)", False)), \
-             patch.object(hal, "install_to_library", wraps=lambda *a, **k: "/x") as inst, \
-             self._serve(b"\x1aE\xdf\xa3matroska"):
-            hal.do_link_download("k1", 949, msg_id=7)
-        self.assertEqual(inst.call_args.kwargs["folder_name"], "Heat Radarr Name (1995)")
-
-    def test_expired_request(self):
-        hal.do_link_download("missing", 949, msg_id=7)
-        self.assertIn("scaduta", self.last_text())
-
-
 class TestRadarrMovieFolder(unittest.TestCase):
     def test_without_radarr(self):
         with patch.object(hal, "RADARR_URL", ""), patch.object(hal, "RADARR_API_KEY", ""):
@@ -7454,6 +7207,1266 @@ class TestRadarrMovieFolder(unittest.TestCase):
         with patch.object(hal, "RADARR_URL", "http://r"), patch.object(hal, "RADARR_API_KEY", "k"), \
              patch.object(hal.RadarrClient, "add", side_effect=urllib.error.URLError("down")):
             self.assertEqual(hal._radarr_movie_folder(949), (None, False))
+
+
+class TestXPostLinks(unittest.TestCase):
+    def test_fetch_x_post_returns_text_and_links(self):
+        html_body = ('<blockquote><p>Il film completo di Heat: <a href="https://t.co/abc">drive.google.com/file/d/…</a>'
+                     ' <a href="https://twitter.com/hashtag/cinema">#cinema</a></p>&mdash; Tizio '
+                     '<a href="https://twitter.com/tizio/status/1">1 gen</a></blockquote>')
+        body = json.dumps({"html": html_body}).encode()
+        out = hal.fetch_x_post("https://x.com/tizio/status/1", opener=lambda req, timeout=20: _FakeResponse(body))
+        self.assertIn("Il film completo di Heat", out["text"])
+        self.assertEqual(out["links"][0], "https://t.co/abc")
+
+    def test_fetch_x_post_failure(self):
+        def boom(req, timeout=20):
+            raise urllib.error.URLError("down")
+        self.assertEqual(hal.fetch_x_post("https://x.com/a/status/1", opener=boom), {"text": "", "links": []})
+
+
+# --- link safety ----------------------------------------------------------------
+
+_PUBLIC_IP = "93.184.216.34"
+_DNS = {}  # host -> ip; anything else resolves to a public address
+
+
+def _fake_resolve(host, port, proto=0, **kw):
+    ip = _DNS.get(host, _PUBLIC_IP)
+    family = 10 if ":" in ip else 2
+    return [(family, 1, 6, "", (ip, port))]
+
+
+# Tests never touch real DNS: hosts are public unless a test says otherwise.
+hal._resolve_host = _fake_resolve
+
+
+class _FakeHTTP(urllib.request.BaseHandler):
+    """urllib handler answering from a dict url -> (code, headers, body)."""
+    handler_order = 100
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.seen = []
+
+    def _answer(self, req):
+        import email.message
+        url = req.full_url
+        self.seen.append(url)
+        code, headers, body = self.routes[url]
+        msg = email.message.Message()
+        for k, v in headers.items():
+            msg[k] = v
+        resp = urllib.response.addinfourl(io.BytesIO(body), msg, url, code)
+        resp.msg = "OK" if code == 200 else "Found"
+        return resp
+
+    http_open = _answer
+    https_open = _answer
+
+
+class _LinkNetFixture(unittest.TestCase):
+    def setUp(self):
+        _DNS.clear()
+        self._build = urllib.request.build_opener
+
+    def tearDown(self):
+        _DNS.clear()
+        urllib.request.build_opener = self._build
+
+    def serve(self, routes):
+        fake = _FakeHTTP(routes)
+        urllib.request.build_opener = lambda *handlers: self._build(*handlers, fake)
+        return fake
+
+
+class TestCheckUrlSafe(_LinkNetFixture):
+    def test_public_https_passes(self):
+        hal.check_url_safe("https://example.com/film.mkv")
+        hal.check_url_safe("http://example.com:8080/film.mkv")
+
+    def test_only_http_and_https(self):
+        for url in ("ftp://example.com/f.mkv", "file:///etc/passwd", "gopher://example.com/", "javascript:alert(1)"):
+            with self.assertRaises(hal.UnsafeLinkError, msg=url):
+                hal.check_url_safe(url)
+
+    def test_private_literal_addresses(self):
+        for host in ("127.0.0.1", "10.1.2.3", "172.16.0.5", "172.31.255.1", "192.168.1.10", "169.254.169.254",
+                     "0.0.0.0", "[::1]", "[fc00::1]", "[fd12::5]", "[fe80::1]", "[::ffff:127.0.0.1]"):
+            with self.assertRaises(hal.UnsafeLinkError, msg=host):
+                hal.check_url_safe(f"http://{host}/film.mkv")
+
+    def test_public_literal_address(self):
+        hal.check_url_safe("http://8.8.8.8/film.mkv")
+
+    def test_container_and_local_names(self):
+        for host in ("radarr", "emby", "hal", "transmission", "localhost", "nas", "radarr:7878",
+                     "printer.local", "router.lan", "host.docker.internal"):
+            with self.assertRaises(hal.UnsafeLinkError, msg=host):
+                hal.check_url_safe(f"http://{host}/x")
+
+    def test_public_name_resolving_to_private_address(self):
+        for ip in ("192.168.1.2", "10.0.0.8", "127.0.0.1", "172.20.0.3", "169.254.1.1", "::1", "fc00::2"):
+            _DNS["evil.example"] = ip
+            with self.assertRaises(hal.UnsafeLinkError, msg=ip):
+                hal.check_url_safe("https://evil.example/film.mkv")
+
+
+class TestSafeRedirects(_LinkNetFixture):
+    def test_redirect_to_public_host_is_followed(self):
+        self.serve({
+            "https://a.example/f": (302, {"Location": "https://cdn.example/f.mkv"}, b""),
+            "https://cdn.example/f.mkv": (200, {"Content-Type": "video/x-matroska"}, b"\x1aE\xdf\xa3"),
+        })
+        with hal.safe_urlopen(urllib.request.Request("https://a.example/f")) as resp:
+            self.assertEqual(resp.read(), b"\x1aE\xdf\xa3")
+
+    def test_redirect_to_private_address_is_blocked(self):
+        fake = self.serve({
+            "https://a.example/f": (302, {"Location": "http://192.168.1.5/admin"}, b""),
+            "http://192.168.1.5/admin": (200, {}, b"secret"),
+        })
+        with self.assertRaises(hal.UnsafeLinkError):
+            hal.safe_urlopen(urllib.request.Request("https://a.example/f"))
+        self.assertNotIn("http://192.168.1.5/admin", fake.seen)
+
+    def test_redirect_to_host_resolving_privately_is_blocked(self):
+        _DNS["inside.example"] = "10.0.0.2"
+        fake = self.serve({
+            "https://a.example/f": (302, {"Location": "https://b.example/g"}, b""),
+            "https://b.example/g": (301, {"Location": "http://inside.example/x"}, b""),
+            "http://inside.example/x": (200, {}, b"secret"),
+        })
+        with self.assertRaises(hal.UnsafeLinkError):
+            hal.safe_urlopen(urllib.request.Request("https://a.example/f"))
+        self.assertNotIn("http://inside.example/x", fake.seen)
+
+    def test_redirect_to_container_name_is_blocked(self):
+        self.serve({"https://a.example/f": (302, {"Location": "http://radarr:7878/api"}, b"")})
+        with self.assertRaises(hal.UnsafeLinkError):
+            hal.safe_urlopen(urllib.request.Request("https://a.example/f"))
+
+    def test_at_most_five_redirects(self):
+        routes = {f"https://a.example/{i}": (302, {"Location": f"https://a.example/{i + 1}"}, b"") for i in range(6)}
+        routes["https://a.example/6"] = (200, {}, b"ok")
+        self.serve(routes)
+        with self.assertRaises(urllib.error.HTTPError):
+            hal.safe_urlopen(urllib.request.Request("https://a.example/0"))
+
+    def test_five_redirects_are_fine(self):
+        routes = {f"https://a.example/{i}": (302, {"Location": f"https://a.example/{i + 1}"}, b"") for i in range(5)}
+        routes["https://a.example/5"] = (200, {}, b"ok")
+        self.serve(routes)
+        with hal.safe_urlopen(urllib.request.Request("https://a.example/0")) as resp:
+            self.assertEqual(resp.read(), b"ok")
+
+    def test_download_stream_redirected_to_private_is_blocked(self):
+        self.serve({"https://cdn.example/f.mkv": (302, {"Location": "http://127.0.0.1:8096/"}, b"")})
+        dest = os.path.join(tempfile.mkdtemp(), "movie.mkv")
+        with self.assertRaises(hal.UnsafeLinkError):
+            hal.stream_download("https://cdn.example/f.mkv", dest, 10 ** 6)
+        self.assertFalse(os.path.exists(dest))
+
+
+class TestShortLinks(_LinkNetFixture):
+    def test_resolve_tco_from_redirect(self):
+        def opener(req, timeout=15):
+            raise urllib.error.HTTPError(req.full_url, 301, "Moved",
+                                         {"Location": "https://dropbox.com/s/x/Heat.1995.mkv?dl=0"}, None)
+        self.assertEqual(hal.resolve_short_link("https://t.co/abc", opener=opener),
+                         "https://dropbox.com/s/x/Heat.1995.mkv?dl=0")
+
+    def test_resolve_tco_from_meta_refresh(self):
+        page = b'<head><META http-equiv="refresh" content="0;URL=https://archive.org/details/heat"></head>'
+        self.assertEqual(hal.resolve_short_link("https://t.co/abc", opener=lambda req, timeout=15: _FakeResponse(page)),
+                         "https://archive.org/details/heat")
+
+    def test_chain_of_shorteners(self):
+        hops = {"https://bit.ly/a": "https://t.co/b", "https://t.co/b": "https://mega.nz/file/abcdefgh#key"}
+
+        def opener(req, timeout=15):
+            raise urllib.error.HTTPError(req.full_url, 301, "Moved", {"Location": hops[req.full_url]}, None)
+        self.assertEqual(hal.resolve_short_link("https://bit.ly/a", opener=opener), "https://mega.nz/file/abcdefgh#key")
+
+    def test_short_link_to_private_address_is_blocked(self):
+        def opener(req, timeout=15):
+            raise urllib.error.HTTPError(req.full_url, 301, "Moved", {"Location": "http://10.0.0.1/x"}, None)
+        with self.assertRaises(hal.UnsafeLinkError):
+            hal.resolve_short_link("https://t.co/abc", opener=opener)
+
+    def test_other_links_and_failures(self):
+        self.assertEqual(hal.resolve_short_link("https://e.com/a"), "https://e.com/a")
+
+        def boom(req, timeout=15):
+            raise urllib.error.URLError("dns")
+        self.assertEqual(hal.resolve_short_link("https://t.co/zz", opener=boom), "https://t.co/zz")
+
+
+class TestFileNames(unittest.TestCase):
+    def test_clean_file_name(self):
+        self.assertEqual(hal.clean_file_name("../../etc/passwd"), "passwd")
+        self.assertEqual(hal.clean_file_name("..\\..\\Windows\\film.mkv"), "film.mkv")
+        self.assertEqual(hal.clean_file_name("Heat\x00\x1b[31m.mkv"), "Heat[31m.mkv")
+        self.assertEqual(hal.clean_file_name("..hidden.mkv"), "hidden.mkv")
+        self.assertEqual(hal.clean_file_name("%2e%2e%2fHeat.mkv"), "Heat.mkv")
+        self.assertIsNone(hal.clean_file_name("../"))
+        self.assertIsNone(hal.clean_file_name(None))
+
+    def test_video_extensions_allowed(self):
+        for name in ("Heat.1995.mkv", "a.MP4", "a.avi", "a.m4v", "a.mov", "Il sorpasso (1962).mkv"):
+            self.assertEqual(hal.file_name_kind(name), "video", name)
+
+    def test_subtitles(self):
+        self.assertEqual(hal.file_name_kind("Heat.it.srt"), "subtitle")
+        self.assertEqual(hal.file_name_kind("Heat.ass"), "subtitle")
+
+    def test_double_extension_and_executables(self):
+        for name in ("Heat.mkv.exe", "Heat.exe.mkv", "film.msi", "a.bat", "a.cmd", "a.scr", "a.js", "a.vbs",
+                     "a.apk", "a.dmg", "a.sh", "a.lnk", "a.jar", "Heat.mp4.scr"):
+            self.assertEqual(hal.file_name_kind(name), "executable", name)
+
+    def test_archives(self):
+        for name in ("Heat.zip", "Heat.rar", "Heat.7z", "Heat.part1.rar", "Heat.r01", "Heat.iso"):
+            self.assertEqual(hal.file_name_kind(name), "archive", name)
+
+    def test_other_and_missing(self):
+        self.assertEqual(hal.file_name_kind("Heat.txt"), "other")
+        self.assertEqual(hal.file_name_kind("Heat.wmv"), "other")
+        self.assertIsNone(hal.file_name_kind(None))
+
+
+def _fc(**kw):
+    base = dict(service="Dropbox", name="Heat.1995.mkv", url="https://dl.dropbox.com/s/a/Heat.1995.mkv",
+                size=2 * 1024 ** 3, content_type="video/x-matroska")
+    base.update(kw)
+    return hal._file(**base)
+
+
+class TestReviewFile(unittest.TestCase):
+    FREE = 500 * 1024 ** 3
+
+    def review(self, **kw):
+        return hal.review_file(_fc(**kw), free_bytes=self.FREE)
+
+    def checks(self, problems, severity):
+        return [p[0] for p in problems if p[2] == severity]
+
+    def test_clean_file_is_ok(self):
+        self.assertEqual(self.review(), ("ok", []))
+
+    def test_octet_stream_with_video_name_is_ok(self):
+        self.assertEqual(self.review(content_type="application/octet-stream")[0], "ok")
+
+    def test_html_is_rejected(self):
+        verdict, problems = self.review(content_type="text/html; charset=utf-8")
+        self.assertEqual((verdict, self.checks(problems, "reject")), ("reject", ["content_type"]))
+
+    def test_windows_program_is_rejected(self):
+        verdict, problems = self.review(content_type="application/x-msdownload")
+        self.assertEqual((verdict, self.checks(problems, "reject")), ("reject", ["content_type"]))
+
+    def test_executable_name_is_rejected(self):
+        verdict, problems = self.review(name="Heat.1995.mkv.exe", content_type="application/octet-stream")
+        self.assertEqual(verdict, "reject")
+        self.assertIn("programma", problems[0][1])
+
+    def test_archive_is_rejected_with_reason(self):
+        verdict, problems = self.review(name="Heat.zip", content_type="application/zip")
+        self.assertEqual(verdict, "reject")
+        self.assertIn("archivio", problems[0][1])
+
+    def test_octet_stream_without_name_asks(self):
+        verdict, problems = self.review(name=None, content_type="application/octet-stream")
+        self.assertEqual((verdict, self.checks(problems, "confirm")), ("confirm", ["content_type"]))
+
+    def test_unusual_content_type_asks(self):
+        self.assertEqual(self.review(content_type="application/pdf")[0], "confirm")
+
+    def test_small_file_asks(self):
+        verdict, problems = self.review(size=10 * 1024 ** 2)
+        self.assertEqual((verdict, self.checks(problems, "confirm")), ("confirm", ["size"]))
+
+    def test_unknown_size_asks(self):
+        self.assertEqual(self.review(size=None)[0], "confirm")
+
+    def test_too_big_is_rejected(self):
+        verdict, problems = self.review(size=hal.LINK_MAX_DOWNLOAD_BYTES + 1)
+        self.assertEqual((verdict, self.checks(problems, "reject")), ("reject", ["size"]))
+
+    def test_not_enough_disk(self):
+        verdict, problems = hal.review_file(_fc(), free_bytes=3 * 1024 ** 3)
+        self.assertEqual((verdict, self.checks(problems, "reject")), ("reject", ["disk"]))
+
+    def test_disk_counts_remux_copy(self):
+        # 4 GB mp4 needs 8 GB + margin (the remux writes a second copy); an mkv only 4 GB + margin.
+        free = 9 * 1024 ** 3
+        self.assertEqual(hal.review_file(_fc(name="a.mkv", size=4 * 1024 ** 3), free_bytes=free)[0], "ok")
+        self.assertEqual(hal.review_file(_fc(name="a.mp4", size=4 * 1024 ** 3), free_bytes=free)[0], "reject")
+
+    def test_unknown_site_from_fallback_asks(self):
+        verdict, problems = self.review(fallback=True, service="film-gratis.example")
+        self.assertEqual((verdict, self.checks(problems, "confirm")), ("confirm", ["service"]))
+
+    def test_youtube_skips_file_checks(self):
+        fc = hal._file("YouTube", name="Nosferatu (1922) full movie", method="youtube", ref="abc")
+        self.assertEqual(hal.review_file(fc, free_bytes=self.FREE), ("ok", []))
+
+
+def _write(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+class _Proc:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def _ffprobe(duration=5400.0, video=True, rc=0):
+    streams = ([{"codec_type": "video"}] if video else []) + [{"codec_type": "audio"}]
+    return lambda cmd, **kw: _Proc(rc, json.dumps({"streams": streams, "format": {"duration": str(duration)}}))
+
+
+class TestDownloadedFileChecks(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_magic_bytes(self):
+        self.assertEqual(hal.detect_video_magic(_write(f"{self.tmp}/a", b"\x1a\x45\xdf\xa3\x01rest")), "matroska")
+        self.assertEqual(hal.detect_video_magic(_write(f"{self.tmp}/b", b"\x00\x00\x00\x20ftypisom")), "mp4")
+        self.assertEqual(hal.detect_video_magic(_write(f"{self.tmp}/c", b"\x00\x00\x00\x14ftypqt  ")), "mp4")
+        self.assertEqual(hal.detect_video_magic(_write(f"{self.tmp}/d", b"RIFF\x10\x00\x00\x00AVI LIST")), "avi")
+
+    def test_magic_bytes_fail(self):
+        self.assertIsNone(hal.detect_video_magic(_write(f"{self.tmp}/e", b"MZ\x90\x00 windows program")))
+        self.assertIsNone(hal.detect_video_magic(_write(f"{self.tmp}/f", b"<!DOCTYPE html>")))
+        self.assertIsNone(hal.detect_video_magic(_write(f"{self.tmp}/g", b"PK\x03\x04zip")))
+        self.assertIsNone(hal.detect_video_magic(f"{self.tmp}/missing"))
+
+    def test_probe_media(self):
+        self.assertEqual(hal.probe_media("x", runner=_ffprobe(5400)), {"has_video": True, "duration": 5400.0})
+        self.assertFalse(hal.probe_media("x", runner=_ffprobe(video=False))["has_video"])
+        self.assertFalse(hal.probe_media("x", runner=_ffprobe(rc=1))["has_video"])
+
+    def test_verify_passes(self):
+        path = _write(f"{self.tmp}/m.mkv", b"\x1a\x45\xdf\xa3data")
+        self.assertEqual(hal.verify_downloaded_video(path, _fc(), probe_runner=_ffprobe(6000)), 6000.0)
+
+    def test_verify_wrong_magic(self):
+        path = _write(f"{self.tmp}/m.mkv", b"MZ\x90\x00")
+        with self.assertRaises(hal.LinkCheckError) as ctx:
+            hal.verify_downloaded_video(path, _fc(), probe_runner=_ffprobe())
+        self.assertEqual(ctx.exception.check, "magic")
+
+    def test_verify_no_video_stream(self):
+        path = _write(f"{self.tmp}/m.mkv", b"\x1a\x45\xdf\xa3data")
+        with self.assertRaises(hal.LinkCheckError) as ctx:
+            hal.verify_downloaded_video(path, _fc(), probe_runner=_ffprobe(video=False))
+        self.assertEqual(ctx.exception.check, "ffprobe")
+
+
+class TestStreamDownload(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.dest = os.path.join(self.tmp, "movie.mkv")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def opener(self, body, headers=None):
+        return lambda req, timeout=60: _FakeResponse(body, headers or {"Content-Type": "video/x-matroska"})
+
+    def test_downloads_within_limit(self):
+        seen = []
+        hal.stream_download("https://e.com/f", self.dest, 100, opener=self.opener(b"x" * 50), chunk_size=10,
+                            progress_cb=lambda d, t: seen.append(d))
+        self.assertEqual(os.path.getsize(self.dest), 50)
+        self.assertEqual(seen[-1], 50)
+
+    def test_aborts_when_bigger_than_declared(self):
+        with self.assertRaises(hal.LinkCheckError) as ctx:
+            hal.stream_download("https://e.com/f", self.dest, 30, opener=self.opener(b"x" * 50), chunk_size=10)
+        self.assertEqual(ctx.exception.check, "size")
+        self.assertFalse(os.path.exists(self.dest))
+
+    def test_announced_size_over_limit(self):
+        opener = self.opener(b"x", {"Content-Type": "video/mp4", "Content-Length": "999999"})
+        with self.assertRaises(hal.LinkCheckError):
+            hal.stream_download("https://e.com/f", self.dest, 1000, opener=opener)
+
+    def test_web_page_instead_of_file(self):
+        with self.assertRaises(hal.LinkCheckError) as ctx:
+            hal.stream_download("https://e.com/f", self.dest, 1000,
+                                opener=self.opener(b"<html>login</html>", {"Content-Type": "text/html"}))
+        self.assertEqual(ctx.exception.check, "content_type")
+
+    def test_drive_quota_page(self):
+        page = b"<html><head><title>Google Drive - Quota exceeded</title></head></html>"
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.stream_download("https://drive.usercontent.google.com/download?id=x", self.dest, 1000,
+                                opener=self.opener(page, {"Content-Type": "text/html"}))
+        self.assertEqual(ctx.exception.code, "quota")
+
+
+# --- resolvers ---------------------------------------------------------------------
+
+def _router(routes):
+    """fetch(url, **kw) stub answering from {substring: value or exception}."""
+    calls = []
+
+    def fetch(url, *a, **kw):
+        calls.append((url, kw))
+        for needle, value in routes.items():
+            if needle in url:
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        raise AssertionError(f"unexpected request {url}")
+    fetch.calls = calls
+    return fetch
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("https://x", code, "err", {}, None)
+
+
+class TestFindResolver(unittest.TestCase):
+    def test_services(self):
+        cases = {
+            "https://drive.google.com/drive/folders/1AbC?usp=sharing": "Google Drive",
+            "https://drive.google.com/file/d/1AbC/view": "Google Drive",
+            "https://www.dropbox.com/scl/fi/abc/Heat.mkv?rlkey=x&dl=0": "Dropbox",
+            "https://1drv.ms/v/s!AbC": "OneDrive",
+            "https://onedrive.live.com/?cid=1&id=2": "OneDrive",
+            "https://acme-my.sharepoint.com/:v:/g/personal/x/AbC": "OneDrive",
+            "https://mega.nz/file/abcdefgh#key": "MEGA",
+            "https://www.mediafire.com/file/abc123/Heat.mkv/file": "MediaFire",
+            "https://pixeldrain.com/u/AbC12": "pixeldrain",
+            "https://gofile.io/d/AbC": "gofile",
+            "https://wetransfer.com/downloads/aaa/bbb": "WeTransfer",
+            "https://archive.org/details/nosferatu": "archive.org",
+            "https://cdn.example.com/Heat%20(1995).MKV?token=1": "direct",
+        }
+        for url, service in cases.items():
+            self.assertEqual(hal.find_resolver(url)[0], service, url)
+
+    def test_no_resolver_for_pages(self):
+        for url in ("https://www.imdb.com/title/tt0113277/", "https://drive.google.com/", "https://archive.org/search"):
+            self.assertEqual(hal.find_resolver(url), (None, None), url)
+
+
+class TestDriveResolver(unittest.TestCase):
+    FOLDER_PAGE = ('<div class="flip-entry" id="entry-VID1"><div class="flip-entry-title">Tardes.de.soledad.2024.mkv</div>'
+                   '<div class="flip-entry" id="entry-SUB1"><div class="flip-entry-title">Tardes.de.soledad.it.srt</div>'
+                   '<div class="flip-entry" id="entry-ZIP1"><div class="flip-entry-title">extras.zip</div>')
+    CONFIRM = ('<form id="download-form" action="https://drive.usercontent.google.com/download" method="get">'
+               '<input type="hidden" name="id" value="VID1"><input type="hidden" name="export" value="download">'
+               '<input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="u-1"></form>')
+
+    def test_list_folder(self):
+        files = hal.list_drive_folder("F1", opener=lambda req, timeout=20: _FakeResponse(self.FOLDER_PAGE.encode()))
+        self.assertEqual([f["id"] for f in files], ["VID1", "SUB1", "ZIP1"])
+
+    def test_folder_returns_videos_with_subtitles(self):
+        with patch.object(hal, "list_drive_folder", return_value=[
+                {"id": "VID1", "name": "Tardes.de.soledad.2024.mkv"}, {"id": "SUB1", "name": "Tardes.it.srt"},
+                {"id": "ZIP1", "name": "extras.zip"}]):
+            files = hal.resolve_google_drive("https://drive.google.com/drive/folders/F1?usp=sharing")
+        self.assertEqual([f["name"] for f in files], ["Tardes.de.soledad.2024.mkv", "extras.zip"])
+        self.assertEqual([s["name"] for s in files[0]["subtitles"]], ["Tardes.it.srt"])
+        self.assertEqual(files[0]["refresh"], {"kind": "drive", "id": "VID1"})
+
+    def test_empty_or_private_folder(self):
+        with patch.object(hal, "list_drive_folder", return_value=[]):
+            with self.assertRaises(hal.ResolverError) as ctx:
+                hal.resolve_google_drive("https://drive.google.com/drive/folders/F1")
+        self.assertEqual(ctx.exception.code, "no_video")
+
+    def test_big_file_confirm_form_uses_uuid(self):
+        seen = []
+
+        def prober(url, read_page=True):
+            seen.append(url)
+            if "uuid=u-1" in url:
+                return {"kind": "direct", "final_url": url, "filename": "Tardes.mkv", "size": 6 * 10 ** 9,
+                        "content_type": "application/octet-stream", "html": None}
+            return {"kind": "page", "final_url": url, "html": self.CONFIRM}
+        probe = hal.resolve_drive_download("VID1", prober=prober)
+        self.assertEqual(probe["size"], 6 * 10 ** 9)
+        self.assertIn("confirm=t", seen[1])
+
+    def test_quota_exceeded(self):
+        prober = lambda url, read_page=True: {"kind": "page", "final_url": url,
+                                              "html": "<title>Google Drive - Quota exceeded</title>"}
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.resolve_drive_download("VID1", prober=prober)
+        self.assertEqual(ctx.exception.code, "quota")
+
+    def test_private_file(self):
+        prober = lambda url, read_page=True: {"kind": "page", "final_url": url, "html": "<title>Sign in</title>"}
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.resolve_drive_download("VID1", prober=prober)
+        self.assertEqual(ctx.exception.code, "private")
+
+
+class TestOtherResolvers(unittest.TestCase):
+    def test_dropbox_forces_download(self):
+        [fc] = hal.resolve_dropbox("https://www.dropbox.com/scl/fi/abc/Heat.1995.mkv?rlkey=k&dl=0")
+        self.assertIn("dl=1", fc["url"])
+        self.assertIn("rlkey=k", fc["url"])
+        self.assertEqual(fc["name"], "Heat.1995.mkv")
+
+    def test_dropbox_folder_is_explained(self):
+        for url in ("https://www.dropbox.com/sh/abc/def?dl=0", "https://www.dropbox.com/scl/fo/abc/def?rlkey=x"):
+            with self.assertRaises(hal.ResolverError) as ctx:
+                hal.resolve_dropbox(url)
+            self.assertEqual(ctx.exception.code, "dropbox_folder")
+
+    def test_onedrive_file(self):
+        fetch = _router({"api.onedrive.com": {"name": "Heat.1995.mkv", "size": 5, "file": {"mimeType": "video/x-matroska"},
+                                              "@content.downloadUrl": "https://public.dm.files.1drv.com/y4m"}})
+        [fc] = hal.resolve_onedrive("https://1drv.ms/v/s!AbC", fetch=fetch)
+        self.assertEqual((fc["name"], fc["url"], fc["size"]), ("Heat.1995.mkv", "https://public.dm.files.1drv.com/y4m", 5))
+        self.assertIn("/shares/u!", fetch.calls[0][0])
+
+    def test_onedrive_folder(self):
+        fetch = _router({"api.onedrive.com": {"folder": {}, "children": [
+            {"name": "a.mkv", "file": {}, "@content.downloadUrl": "https://d/a"}, {"name": "sub", "folder": {}}]}})
+        self.assertEqual([f["name"] for f in hal.resolve_onedrive("https://1drv.ms/f/s!X", fetch=fetch)], ["a.mkv"])
+
+    def test_onedrive_not_found(self):
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.resolve_onedrive("https://1drv.ms/v/s!AbC", fetch=_router({"api": _http_error(404)}))
+        self.assertEqual(ctx.exception.code, "not_found")
+
+    def test_sharepoint_download_param(self):
+        [fc] = hal.resolve_onedrive("https://acme-my.sharepoint.com/:v:/g/personal/x/AbC?e=1")
+        self.assertTrue(fc["url"].endswith("?e=1&download=1"))
+
+    def test_mega_file(self):
+        fetch = _router({"g.api.mega.co.nz": [{"s": 4_000_000_000, "at": "encrypted"}]})
+        [fc] = hal.resolve_mega("https://mega.nz/file/abcdefgh#secretkey", fetch=fetch)
+        self.assertEqual((fc["method"], fc["size"], fc["ref"]), ("mega", 4_000_000_000, "https://mega.nz/file/abcdefgh#secretkey"))
+        self.assertEqual(fetch.calls[0][1]["data"], [{"a": "g", "p": "abcdefgh"}])
+
+    def test_mega_errors(self):
+        for code, expected in ((-9, "not_found"), (-11, "private"), (-17, "quota")):
+            with self.assertRaises(hal.ResolverError) as ctx:
+                hal.resolve_mega("https://mega.nz/file/abcdefgh#k", fetch=_router({"mega": [code]}))
+            self.assertEqual(ctx.exception.code, expected)
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.resolve_mega("https://mega.nz/folder/abcdefgh#k")
+        self.assertEqual(ctx.exception.code, "mega_folder")
+        with self.assertRaises(hal.ResolverError):
+            hal.resolve_mega("https://mega.nz/file/abcdefgh")  # no key: can't decrypt
+
+    def test_mediafire_file(self):
+        page = ('<div class="filename">Heat.1995.mkv</div>'
+                '<a class="input popsok" href="https://download1234.mediafire.com/abc/xyz/Heat.1995.mkv">Download</a>')
+        [fc] = hal.resolve_mediafire("https://www.mediafire.com/file/xyz/Heat.1995.mkv/file",
+                                     fetch_text=lambda url: page)
+        self.assertEqual((fc["name"], fc["url"]), ("Heat.1995.mkv", "https://download1234.mediafire.com/abc/xyz/Heat.1995.mkv"))
+        self.assertEqual(fc["refresh"]["kind"], "mediafire")
+
+    def test_mediafire_dead_file(self):
+        with self.assertRaises(hal.ResolverError):
+            hal.resolve_mediafire("https://www.mediafire.com/file/xyz/f/file", fetch_text=lambda url: "<html>gone</html>")
+
+    def test_mediafire_folder(self):
+        fetch = _router({"folder/get_content.php": {"response": {"folder_content": {"files": [
+            {"quickkey": "q1", "filename": "Heat.1995.mkv", "size": "123"}]}}}})
+        [fc] = hal.resolve_mediafire("https://www.mediafire.com/folder/abc123/films", fetch=fetch)
+        self.assertEqual((fc["name"], fc["size"]), ("Heat.1995.mkv", 123))
+
+    def test_pixeldrain(self):
+        fetch = _router({"/api/file/AbC/info": {"name": "Heat.1995.mkv", "size": 7, "mime_type": "video/x-matroska"},
+                         "/api/list/L1": {"files": [{"id": "a1", "name": "a.mkv"}, {"id": "a2", "name": "b.mp4"}]}})
+        [fc] = hal.resolve_pixeldrain("https://pixeldrain.com/u/AbC", fetch=fetch)
+        self.assertEqual(fc["url"], "https://pixeldrain.com/api/file/AbC?download")
+        self.assertEqual(len(hal.resolve_pixeldrain("https://pixeldrain.com/l/L1", fetch=fetch)), 2)
+        with self.assertRaises(hal.ResolverError):
+            hal.resolve_pixeldrain("https://pixeldrain.com/u/Gone", fetch=_router({"pixeldrain": _http_error(404)}))
+
+    def test_gofile(self):
+        fetch = _router({
+            "/accounts": {"status": "ok", "data": {"token": "guest-token"}},
+            "/contents/AbC": {"status": "ok", "data": {"type": "folder", "children": {
+                "1": {"type": "file", "name": "Heat.1995.mkv", "size": 9, "link": "https://store1.gofile.io/download/x/Heat.1995.mkv"},
+                "2": {"type": "folder", "name": "extra"}}}},
+        })
+        [fc] = hal.resolve_gofile("https://gofile.io/d/AbC", fetch=fetch, fetch_text=lambda url: 'wt: "zzz"')
+        self.assertEqual(fc["headers"], {"Cookie": "accountToken=guest-token"})
+        self.assertEqual(fetch.calls[1][1]["headers"]["X-Website-Token"], "zzz")
+
+    def test_gofile_not_found(self):
+        fetch = _router({"/accounts": {"data": {"token": "t"}}, "/contents/": {"status": "error-notFound"}})
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.resolve_gofile("https://gofile.io/d/AbC", fetch=fetch, fetch_text=lambda url: "")
+        self.assertEqual(ctx.exception.code, "not_found")
+
+    def test_wetransfer(self):
+        fetch = _router({"prepare-download": {"state": "downloadable", "items": [
+            {"id": "f1", "name": "Heat.1995.mkv", "size": 11}]}})
+        [fc] = hal.resolve_wetransfer("https://wetransfer.com/downloads/aaa111/bbb222", fetch=fetch)
+        self.assertEqual(fc["refresh"], {"kind": "wetransfer", "transfer": "aaa111", "hash": "bbb222", "file": "f1"})
+        with patch.object(hal, "_fetch_json", _router({"/download": {"direct_link": "https://download.wetransfer.com/x"}})):
+            self.assertEqual(hal.fc_direct_url(fc), "https://download.wetransfer.com/x")
+
+    def test_wetransfer_expired(self):
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.resolve_wetransfer("https://wetransfer.com/downloads/aaa/bbb", fetch=_router({"prepare": {"state": "expired"}}))
+        self.assertEqual(ctx.exception.code, "expired")
+
+    def test_archive_org(self):
+        item = {"title": "Nosferatu (1922)", "year": 1922, "file_name": "Nosferatu.mp4", "size": 400 * 1024 ** 2}
+        with patch.object(hal, "_archive_item", return_value=item):
+            [fc] = hal.resolve_archive_org("https://archive.org/details/nosferatu")
+        self.assertEqual((fc["name"], fc["title_hint"]), ("Nosferatu.mp4", "Nosferatu (1922)"))
+        self.assertIn("archive.org/download/nosferatu/", fc["url"])
+
+    def test_direct(self):
+        [fc] = hal.resolve_direct("https://cdn.example.com/films/Heat%20(1995).mkv?token=secret")
+        self.assertEqual((fc["name"], fc["host"]), ("Heat (1995).mkv", "cdn.example.com"))
+
+
+class TestGenericFallback(unittest.TestCase):
+    PAGE = """<html><head><meta property="og:video" content="https://cdn.example/og.mp4">
+    <title>Guarda Heat (1995)</title></head><body>
+    <video src="/media/heat.mp4"></video>
+    <a href="/download/123">Scarica</a> <a href="https://inside.example/download/x">download</a>
+    <a href="/about">chi siamo</a></body></html>"""
+
+    def tearDown(self):
+        _DNS.clear()
+
+    def test_finds_video_links_one_hop(self):
+        probed = []
+
+        def prober(url):
+            probed.append(url)
+            if url.endswith(("og.mp4", "/download/123")):
+                return {"kind": "direct", "final_url": url, "filename": "heat.mp4", "size": 9, "content_type": "video/mp4"}
+            return {"kind": "page", "final_url": url}
+        page = hal.parse_page(self.PAGE)
+        files = hal.find_video_links_in_page(page, "https://film.example/heat", prober=prober)
+        self.assertEqual({f["url"] for f in files}, {"https://cdn.example/og.mp4", "https://film.example/download/123"})
+        self.assertTrue(all(f["fallback"] for f in files))
+        self.assertIn("https://film.example/media/heat.mp4", probed)
+        self.assertNotIn("https://film.example/about", probed)
+
+    def test_links_to_internal_addresses_are_skipped(self):
+        _DNS["inside.example"] = "192.168.1.1"
+        page = hal.parse_page('<a href="https://inside.example/download/x">download</a>')
+        files = hal.find_video_links_in_page(page, "https://film.example/",
+                                             prober=lambda u: hal.probe_link(u, opener=hal.safe_urlopen))
+        self.assertEqual(files, [])
+
+    def test_known_unsupported_hosts(self):
+        self.assertEqual(hal._known_file_host("https://1fichier.com/?abc"), "1fichier")
+        self.assertEqual(hal._known_file_host("https://www.terabox.com/s/x"), "TeraBox")
+        self.assertIsNone(hal._known_file_host("https://example.com"))
+
+
+# --- YouTube -------------------------------------------------------------------------
+
+def _yt_runner(info=None, rc=0, stderr=""):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return _Proc(rc, json.dumps(info or {}), stderr)
+    run.calls = calls
+    return run
+
+
+class TestYoutubeTitleHints(unittest.TestCase):
+    def test_hints(self):
+        self.assertEqual(hal.youtube_title_hints("Nosferatu (1922) - Full Movie [HD]"),
+                         [{"title": "Nosferatu", "year": 1922}])
+        self.assertEqual(hal.youtube_title_hints("Il sorpasso | Film completo 1962"),
+                         [{"title": "Il sorpasso", "year": 1962}])
+        self.assertEqual(hal.youtube_title_hints("Tony full movie"), [{"title": "Tony", "year": None}])
+        self.assertEqual(hal.youtube_title_hints(""), [])
+
+
+class TestYoutubeTarget(unittest.TestCase):
+    def test_targets(self):
+        cases = {
+            "https://www.youtube.com/watch?v=AbCdEfGhIjK&t=5": ("video", "AbCdEfGhIjK"),
+            "https://youtu.be/AbCdEfGhIjK?si=x": ("video", "AbCdEfGhIjK"),
+            "https://m.youtube.com/watch?v=AbCdEfGhIjK": ("video", "AbCdEfGhIjK"),
+            "https://www.youtube.com/shorts/AbCdEfGhIjK": ("video", "AbCdEfGhIjK"),
+            "https://www.youtube.com/playlist?list=PL1": ("playlist", "https://www.youtube.com/playlist?list=PL1"),
+            "https://www.youtube.com/@criterion": ("channel", "https://www.youtube.com/@criterion"),
+            "https://www.youtube.com/": (None, None),
+            "https://example.com/watch?v=x": (None, None),
+        }
+        for url, expected in cases.items():
+            self.assertEqual(hal.youtube_target(url), expected, url)
+
+    def test_info_reads_metadata_without_downloading(self):
+        run = _yt_runner({"title": "Nosferatu", "duration": 5600})
+        self.assertEqual(hal.youtube_info("https://www.youtube.com/watch?v=x", runner=run)["duration"], 5600)
+        self.assertIn("--skip-download", run.calls[0])
+        self.assertIn("--no-playlist", run.calls[0])
+
+    def test_unavailable_video(self):
+        run = _yt_runner(rc=1, stderr="ERROR: [youtube] x: Video unavailable. This video is unavailable")
+        with self.assertRaises(hal.YoutubeError) as ctx:
+            hal.youtube_info("https://www.youtube.com/watch?v=x", runner=run)
+        self.assertIn("non è disponibile", ctx.exception.text)
+
+    def test_private_and_age_restricted(self):
+        for stderr, words in (("ERROR: Private video. Sign in", "privato"),
+                              ("ERROR: Sign in to confirm your age", "cookie")):
+            with self.assertRaises(hal.YoutubeError) as ctx:
+                hal.youtube_info("u", runner=_yt_runner(rc=1, stderr=stderr))
+            self.assertIn(words, ctx.exception.text)
+
+
+# --- flow ------------------------------------------------------------------------------
+
+class _LinkFlowFixture(unittest.TestCase):
+    PATCHED = ["TMDB_API_KEY", "RADARR_URL", "RADARR_API_KEY", "CERCA_DOWNLOAD_DIR",
+               "tg_send", "tg_edit_message", "tg_answer_callback", "load_requests", "save_requests",
+               "tmdb_search_movies", "tmdb_get_movie_details", "do_scarica_releases", "probe_link",
+               "fetch_x_post", "resolve_short_link", "ask_llm_for_films", "remux_to_mkv", "youtube_info",
+               "probe_media", "download_youtube", "_free_bytes", "fill_file_details"]
+
+    def setUp(self):
+        _DNS.clear()
+        self._orig = {k: getattr(hal, k) for k in self.PATCHED}
+        hal.TMDB_API_KEY = "key"
+        hal.RADARR_URL = ""
+        hal.RADARR_API_KEY = ""
+        self.tmp = tempfile.mkdtemp()
+        hal.CERCA_DOWNLOAD_DIR = os.path.join(self.tmp, "films")
+        os.makedirs(hal.CERCA_DOWNLOAD_DIR)
+        self.sent, self.edited, self.releases = [], [], []
+        self.requests = {}
+        hal.tg_send = lambda t, **k: (self.sent.append((t, k)), {"ok": True, "result": {"message_id": 7}})[1]
+        hal.tg_edit_message = lambda mid, t, **k: self.edited.append((mid, t, k))
+        hal.tg_answer_callback = lambda cb, text="": None
+        hal.load_requests = lambda: json.loads(json.dumps(self.requests))
+
+        def save(r):
+            self.requests.clear()
+            self.requests.update(json.loads(json.dumps(r)))
+        hal.save_requests = save
+        hal.tmdb_get_movie_details = lambda tmdb_id: {"runtime_min": 100, "director": "Someone"}
+        hal.do_scarica_releases = lambda film_hash, tmdb_id, progress_msg_id=None, cerca_fallback=None: \
+            self.releases.append((film_hash, tmdb_id))
+        hal.ask_llm_for_films = lambda text, opener=None: []
+        hal.resolve_short_link = lambda url, opener=None: url
+        hal.probe_link = lambda url, **kw: self.fail(f"unexpected probe of {url}")
+        hal.probe_media = lambda path, runner=None: {"has_video": True, "duration": 6000.0}
+        hal._free_bytes = lambda path: 10 ** 13
+        hal.fill_file_details = lambda fc: fc
+        while not hal.download_queue.empty():
+            hal.download_queue.get_nowait()
+
+    def tearDown(self):
+        for k, v in self._orig.items():
+            setattr(hal, k, v)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        while not hal.download_queue.empty():
+            hal.download_queue.get_nowait()
+        _DNS.clear()
+
+    def last_text(self):
+        return self.edited[-1][1] if self.edited else self.sent[-1][0]
+
+    def last_buttons(self):
+        markup = (self.edited[-1][2] if self.edited else self.sent[-1][1]).get("reply_markup")
+        return [row[0] for row in markup["inline_keyboard"]] if markup else []
+
+    def downloads(self):
+        calls = []
+        return calls, patch.object(hal, "do_link_download",
+                                   side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id))
+
+    @staticmethod
+    def page(html_text, url="https://blog.example/p"):
+        return lambda u, **kw: {"kind": "page", "final_url": u, "filename": None, "size": None,
+                                "content_type": "text/html", "html": html_text}
+
+
+class TestDoLinkRouting(_LinkFlowFixture):
+    def test_page_with_one_film_goes_to_radarr_release_list(self):
+        hal.probe_link = self.page("<title>Heat (1995) recensione</title>")
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        hal.do_link("https://blog.example/heat", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 949)
+
+    def test_ambiguous_page_asks_with_buttons_and_downloads_nothing(self):
+        hal.probe_link = self.page("<title>Tony (2010)</title>")
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(1, "Tony", 2010), _cand(2, "Tony", 2009)]
+        hal.do_link("https://blog.example/tony", progress_msg_id=7)
+        self.assertEqual(self.releases, [])
+        self.assertTrue(self.last_buttons()[0]["callback_data"].startswith("radarr_pick:"))
+
+    def test_unknown_page_explains_how_to_help(self):
+        hal.probe_link = self.page("<title>Bando corti 2027</title>")
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: []
+        hal.do_link("https://regione.example/bando", progress_msg_id=7)
+        self.assertIn("non scarico niente", self.last_text())
+
+    def test_text_next_to_link_wins(self):
+        hal.probe_link = self.page("<title>Altro film (1999)</title>")
+        seen = []
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: (seen.append((q, year)), [_cand(3, "Il sorpasso", 1962)])[1]
+        hal.do_link("https://blog.example/x Il sorpasso 1962", progress_msg_id=7)
+        self.assertEqual(seen[0], ("Il sorpasso", 1962))
+        self.assertEqual(self.releases[0][1], 3)
+
+    def test_magnet_goes_to_radarr(self):
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        hal.do_link("magnet:?xt=urn:btih:abc&dn=Heat.1995.1080p.BluRay.x264", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 949)
+
+    def test_private_address_is_blocked_before_any_request(self):
+        for url in ("http://192.168.1.20:8096/web", "http://radarr:7878/", "http://localhost/x.mkv"):
+            hal.do_link(url, progress_msg_id=7)
+            self.assertIn("Ho bloccato il link", self.last_text(), url)
+
+    def test_short_link_is_expanded_before_choosing_resolver(self):
+        hal.resolve_short_link = lambda url, opener=None: "https://www.dropbox.com/s/a/Heat.1995.mkv?dl=0"
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        hal.fill_file_details = lambda fc: fc.update(size=2 * 1024 ** 3, content_type="video/x-matroska") or fc
+        calls, p = self.downloads()
+        with p:
+            hal.do_link("https://bit.ly/heat", progress_msg_id=7)
+        self.assertEqual(calls, [949])
+        self.assertIn("dl=1", self.requests["pending_links"][next(iter(self.requests["pending_links"]))]["file"]["url"])
+
+    def test_short_link_to_private_address_is_blocked(self):
+        def expand(url, opener=None):
+            raise hal.UnsafeLinkError("private_address")
+        hal.resolve_short_link = expand
+        hal.do_link("https://t.co/abc", progress_msg_id=7)
+        self.assertIn("Ho bloccato il link", self.last_text())
+
+    def test_clean_direct_file_downloads_without_asking(self):
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        hal.fill_file_details = lambda fc: fc.update(size=2 * 1024 ** 3, content_type="video/x-matroska") or fc
+        calls, p = self.downloads()
+        with p:
+            hal.do_link("https://cdn.example/Heat.1995.mkv", progress_msg_id=7)
+        self.assertEqual(calls, [949])
+
+    def test_small_file_asks_with_summary(self):
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        hal.fill_file_details = lambda fc: fc.update(size=5 * 1024 ** 2, content_type="video/mp4") or fc
+        calls, p = self.downloads()
+        with p:
+            hal.do_link("https://cdn.example/Heat.1995.mp4", progress_msg_id=7)
+        self.assertEqual(calls, [])
+        text = self.last_text()
+        self.assertIn("cdn.example", text)
+        self.assertIn("Heat.1995.mp4", text)
+        self.assertIn("5.0 MB", text)
+        buttons = self.last_buttons()
+        self.assertTrue(buttons[0]["text"].startswith("⬇️ Scarica"))
+        self.assertTrue(buttons[0]["callback_data"].startswith("link_pick:"))
+        self.assertEqual(buttons[-1]["text"], "❌ Annulla")
+
+    def test_unclear_name_asks_before_downloading(self):
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(1, "Tony", 2010), _cand(2, "Tony", 2009)]
+        hal.fill_file_details = lambda fc: fc.update(size=2 * 1024 ** 3, content_type="video/x-matroska") or fc
+        calls, p = self.downloads()
+        with p:
+            hal.do_link("https://cdn.example/Tony.mkv", progress_msg_id=7)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(self.last_buttons()), 3)
+
+    def test_executable_is_refused(self):
+        hal.do_link("https://cdn.example/Heat.1995.mkv.exe", progress_msg_id=7)
+        self.assertIn("programma", self.last_text())
+        self.assertNotIn("pending_links", self.requests)
+
+    def test_archive_is_refused_with_reason(self):
+        hal.do_link("https://cdn.example/Heat.1995.zip", progress_msg_id=7)
+        self.assertIn("archivio", self.last_text())
+
+    def test_episode_file_is_refused(self):
+        hal.fill_file_details = lambda fc: fc.update(size=2 * 1024 ** 3, content_type="video/x-matroska") or fc
+        hal.do_link("https://cdn.example/Show.S01E01.mkv", progress_msg_id=7)
+        self.assertIn("serie", self.last_text())
+
+    def test_unknown_site_with_video_asks(self):
+        hal.probe_link = lambda url, **kw: (
+            {"kind": "direct", "final_url": url, "filename": "heat.mp4", "size": 2 * 1024 ** 3, "content_type": "video/mp4"}
+            if url.endswith("/v/heat.mp4") else
+            {"kind": "page", "final_url": url, "filename": None, "size": None, "content_type": "text/html",
+             "html": '<title>Heat (1995) streaming</title><video src="/v/heat.mp4"></video>'})
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        calls, p = self.downloads()
+        with p:
+            hal.do_link("https://film-gratis.example/heat", progress_msg_id=7)
+        self.assertEqual(calls, [])
+        self.assertIn("non è tra quelli che conosco", self.last_text())
+        self.assertTrue(self.last_buttons()[0]["callback_data"].startswith("link_pick:"))
+
+    def test_known_unsupported_service_is_named(self):
+        hal.probe_link = self.page("<title>1fichier.com: Cloud Storage</title>")
+        hal.do_link("https://1fichier.com/?abc123", progress_msg_id=7)
+        self.assertIn("1fichier", self.last_text())
+        self.assertEqual(self.releases, [])
+
+    def test_resolver_refusal_is_explained(self):
+        with patch.object(hal, "_fetch_json", return_value=[-17]):
+            hal.do_link("https://mega.nz/file/abcdefgh#k", progress_msg_id=7)
+        self.assertIn("MEGA", self.last_text())
+        self.assertIn("24 ore", self.last_text())
+
+    def test_folder_with_several_videos_asks_which(self):
+        with patch.object(hal, "list_drive_folder", return_value=[
+                {"id": "A", "name": "Heat.1995.mkv"}, {"id": "B", "name": "Heat.1995.extras.mkv"}]):
+            hal.do_link("https://drive.google.com/drive/folders/F1", progress_msg_id=7)
+        buttons = self.last_buttons()
+        self.assertEqual([b["callback_data"].split(":")[0] for b in buttons], ["link_src", "link_src", "link_cancel"])
+
+    def test_site_down_but_title_given_still_works(self):
+        def boom(url, **kw):
+            raise urllib.error.URLError("dns")
+        hal.probe_link = boom
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(3, "Il sorpasso", 1962)]
+        hal.do_link("https://down.example/p Il sorpasso 1962", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 3)
+
+    def test_network_error_is_reported(self):
+        def boom(url, **kw):
+            raise urllib.error.URLError("dns")
+        hal.probe_link = boom
+        hal.do_link("https://down.example/p", progress_msg_id=7)
+        self.assertIn("Non riesco ad aprire il link", self.last_text())
+
+
+class TestXPostFlow(_LinkFlowFixture):
+    def test_post_naming_a_film_goes_to_radarr(self):
+        hal.fetch_x_post = lambda url: {"text": "Finalmente in sala il nuovo Wenders, Perfect Days", "links": []}
+        hal.ask_llm_for_films = lambda text, opener=None: [{"title": "Perfect Days", "year": 2023}] if "Wenders" in text else []
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(976893, "Perfect Days", 2023)]
+        hal.do_link("https://x.com/someone/status/123", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 976893)
+
+    def test_unreadable_post(self):
+        hal.fetch_x_post = lambda url: {"text": "", "links": []}
+        hal.do_link("https://x.com/someone/status/123", progress_msg_id=7)
+        self.assertIn("post", self.last_text())
+
+    def test_post_with_drive_folder_uses_post_text(self):
+        hal.fetch_x_post = lambda url: {"text": "Tardes de soledad 2024 completo", "links": ["https://t.co/a"]}
+        hal.ask_llm_for_films = lambda text, opener=None: (
+            [{"title": "Tardes de soledad", "year": 2024}] if "Tardes" in text else [])
+        hal.resolve_short_link = lambda url, opener=None: (
+            "https://drive.google.com/drive/folders/F1?usp=sharing" if "t.co" in url else url)
+        hal.fill_file_details = lambda fc: fc.update(size=5 * 1024 ** 3, content_type="video/x-matroska") or fc
+        seen = []
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: (
+            seen.append(q), [_cand(975324, "Afternoons of Solitude", 2025, original_title="Tardes de soledad")]
+            if "tardes" in q.lower() else [])[1]
+        calls, p = self.downloads()
+        with patch.object(hal, "list_drive_folder", return_value=[{"id": "V", "name": "movie_final.mkv"}]), p:
+            hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
+        self.assertEqual(calls, [975324])
+        self.assertEqual(self.releases, [])
+
+    def test_post_link_to_private_address_is_skipped(self):
+        hal.fetch_x_post = lambda url: {"text": "Heat (1995)", "links": ["https://t.co/a"]}
+
+        def expand(url, opener=None):
+            raise hal.UnsafeLinkError("private_address")
+        hal.resolve_short_link = lambda url, opener=None: expand(url) if "t.co" in url else url
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
+        self.assertEqual(self.releases[0][1], 949)
+
+    def test_post_with_youtube_film(self):
+        hal.fetch_x_post = lambda url: {"text": "Nosferatu completo", "links": ["https://youtu.be/AbCdEfGhIjK"]}
+        hal.youtube_info = lambda url, runner=None, playlist=False: {
+            "title": "Nosferatu (1922) full movie", "duration": 5600, "formats": [{"height": 720}]}
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(653, "Nosferatu", 1922)]
+        calls, p = self.downloads()
+        with p:
+            hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
+        self.assertEqual(calls, [653])
+
+
+class TestYoutubeFlow(_LinkFlowFixture):
+    URL = "https://www.youtube.com/watch?v=AbCdEfGhIjK"
+
+    def yt(self, info=None, rc=0, stderr=""):
+        orig = self._orig["youtube_info"]
+        hal.youtube_info = lambda url, runner=None, playlist=False: orig(
+            url, runner=_yt_runner(info, rc, stderr), playlist=playlist)
+
+    def test_long_film_is_downloaded(self):
+        self.yt({"title": "Nosferatu (1922) - Full Movie", "duration": 5640, "description": "F. W. Murnau",
+                 "formats": [{"height": 480}, {"height": 1080}], "live_status": "not_live"})
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(653, "Nosferatu", 1922)]
+        calls, p = self.downloads()
+        with p:
+            hal.do_link(self.URL, progress_msg_id=7)
+        self.assertEqual(calls, [653])
+        entry = next(iter(self.requests["pending_links"].values()))
+        self.assertEqual((entry["file"]["method"], entry["file"]["ref"], entry["file"]["height"]),
+                         ("youtube", "AbCdEfGhIjK", 1080))
+        self.assertIn("1080p", self.edited[-1][1])
+
+    def test_ambiguous_film_asks(self):
+        self.yt({"title": "Tony full movie", "duration": 5640})
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(1, "Tony", 2010), _cand(2, "Tony", 2009)]
+        calls, p = self.downloads()
+        with p:
+            hal.do_link(self.URL, progress_msg_id=7)
+        self.assertEqual(calls, [])
+        self.assertTrue(self.last_buttons()[0]["callback_data"].startswith("link_pick:"))
+
+    def test_short_trailer_offers_radarr(self):
+        self.yt({"title": "Heat (1995) Official Trailer", "duration": 150})
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        calls, p = self.downloads()
+        with p:
+            hal.do_link(self.URL, progress_msg_id=7)
+        self.assertEqual((calls, self.releases), ([], []))
+        self.assertIn("video corto", self.last_text())
+        buttons = self.last_buttons()
+        self.assertTrue(buttons[0]["text"].startswith("🔎 Cerca su Radarr"))
+        self.assertTrue(buttons[0]["callback_data"].startswith("radarr_pick:"))
+        self.assertEqual(buttons[-1]["text"], "❌ Annulla")
+
+    def test_long_review_is_not_a_film(self):
+        self.yt({"title": "Heat (1995) - recensione completa", "duration": 3600})
+        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
+        calls, p = self.downloads()
+        with p:
+            hal.do_link(self.URL, progress_msg_id=7)
+        self.assertEqual(calls, [])
+        self.assertIn("Cerca su Radarr", self.last_buttons()[0]["text"])
+
+    def test_playlist_asks_which_video(self):
+        self.yt({"_type": "playlist", "entries": [{"id": "v1", "title": "Film 1", "duration": 5000},
+                                                  {"id": "v2", "title": "Film 2"}]})
+        hal.do_link("https://www.youtube.com/playlist?list=PL1", progress_msg_id=7)
+        self.assertIn("non scarico niente in blocco", self.last_text())
+        self.assertEqual([b["callback_data"].split(":")[0] for b in self.last_buttons()],
+                         ["link_src", "link_src", "link_cancel"])
+
+    def test_empty_playlist_asks_for_single_video(self):
+        self.yt({"_type": "playlist", "entries": []})
+        hal.do_link("https://www.youtube.com/@canale", progress_msg_id=7)
+        self.assertIn("singolo video", self.last_text())
+
+    def test_unavailable_video(self):
+        self.yt(rc=1, stderr="ERROR: [youtube] AbCdEfGhIjK: Video unavailable. This video is unavailable")
+        hal.do_link(self.URL, progress_msg_id=7)
+        self.assertIn("non è disponibile", self.last_text())
+        self.assertNotIn("pending_links", self.requests)
+
+    def test_live_is_refused(self):
+        self.yt({"title": "Diretta", "is_live": True, "duration": None})
+        hal.do_link(self.URL, progress_msg_id=7)
+        self.assertIn("diretta", self.last_text())
+
+
+class TestDoLinkDownload(_LinkFlowFixture):
+    MKV = b"\x1a\x45\xdf\xa3" + b"\x00" * 60
+
+    def pending(self, **fc_kw):
+        fc = _fc(**fc_kw)
+        self.requests["pending_links"] = {"k1": {"file": fc, "candidates": [_cand(949, "Heat", 1995)]}}
+        return fc
+
+    def serve(self, body, content_type="video/x-matroska"):
+        return patch.object(hal, "safe_urlopen", side_effect=lambda req, timeout=60: _FakeResponse(
+            body, {"Content-Type": content_type, "Content-Length": str(len(body))}))
+
+    def staging(self):
+        return os.path.join(hal.CERCA_DOWNLOAD_DIR, ".hal-incoming")
+
+    def final(self):
+        return os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)", "Heat (1995).mkv")
+
+    def test_downloads_checks_and_installs(self):
+        self.pending(size=len(self.MKV))
+        with self.serve(self.MKV):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertTrue(os.path.isfile(self.final()))
+        self.assertIn("è in libreria", self.last_text())
+        self.assertNotIn("k1", self.requests["pending_links"])
+        self.assertFalse(os.path.exists(self.staging()))
+
+    def test_progress_says_what_and_from_where(self):
+        self.pending(size=len(self.MKV))
+        with self.serve(self.MKV):
+            hal.do_link_download("k1", 949, msg_id=7)
+        first = self.edited[0][1]
+        self.assertIn("Heat.1995.mkv", first)
+        self.assertIn("Dropbox", first)
+
+    def test_mp4_is_remuxed(self):
+        self.pending(name="Heat.1995.mp4", content_type="video/mp4")
+        remuxed = []
+
+        def fake_remux(src, dest, runner=None):
+            remuxed.append(src)
+            shutil.move(src, dest)
+            return dest
+        hal.remux_to_mkv = fake_remux
+        with self.serve(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 20, "video/mp4"):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertEqual(len(remuxed), 1)
+        self.assertTrue(remuxed[0].startswith(self.staging()))
+        self.assertTrue(os.path.isfile(self.final()))
+
+    def test_wrong_magic_bytes_deletes_and_explains(self):
+        self.pending()
+        with self.serve(b"MZ\x90\x00 this is a program", "video/x-matroska"):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertIn("magic", self.last_text())
+        self.assertIn("cancellato", self.last_text())
+        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)")))
+        self.assertFalse(os.path.exists(self.staging()))
+
+    def test_no_video_stream_deletes_and_explains(self):
+        self.pending()
+        hal.probe_media = lambda path, runner=None: {"has_video": False, "duration": 10.0}
+        with self.serve(self.MKV):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertIn("ffprobe", self.last_text())
+        self.assertFalse(os.path.exists(self.staging()))
+
+    def test_bigger_than_declared_aborts(self):
+        self.pending(size=10)
+        with patch.object(hal, "safe_urlopen", side_effect=lambda req, timeout=60: _FakeResponse(
+                self.MKV * 100000, {"Content-Type": "video/x-matroska"})):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertIn("size", self.last_text())
+        self.assertFalse(os.path.exists(self.staging()))
+
+    def test_web_page_instead_of_file(self):
+        self.pending()
+        with self.serve(b"<html>login</html>", "text/html"):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertIn("content_type", self.last_text())
+        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)")))
+
+    def test_short_video_waits_in_quarantine_then_can_be_kept(self):
+        self.pending()
+        hal.probe_media = lambda path, runner=None: {"has_video": True, "duration": 600.0}
+        with self.serve(self.MKV):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertIn("quarantena", self.last_text())
+        self.assertFalse(os.path.exists(self.final()))
+        entry = self.requests["pending_links"]["k1"]
+        self.assertTrue(os.path.isfile(entry["quarantine"]))
+        self.assertEqual([b["callback_data"] for b in self.last_buttons()], ["link_keep:k1:949", "link_cancel:k1"])
+        hal.handle_link_callback("link_keep", "k1:949", "cb", 7)
+        job = hal.download_queue.get_nowait()
+        self.assertEqual((job["type"], job["key"], job["tmdb_id"]), ("link_install", "k1", 949))
+        hal._process_queue_job(job, {})
+        self.assertTrue(os.path.isfile(self.final()))
+        self.assertFalse(os.path.exists(self.staging()))
+
+    def test_short_video_cancel_deletes_quarantine(self):
+        self.pending()
+        hal.probe_media = lambda path, runner=None: {"has_video": True, "duration": 600.0}
+        with self.serve(self.MKV):
+            hal.do_link_download("k1", 949, msg_id=7)
+        quarantine = self.requests["pending_links"]["k1"]["quarantine"]
+        hal.handle_link_callback("link_cancel", "k1", "cb", 7)
+        self.assertFalse(os.path.exists(quarantine))
+        self.assertNotIn("k1", self.requests["pending_links"])
+        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)")))
+
+    def test_youtube_uses_download_youtube(self):
+        fc = hal._file("YouTube", name="Nosferatu", method="youtube", ref="AbCdEfGhIjK", duration=5600, height=1080)
+        self.requests["pending_links"] = {"k1": {"file": fc, "candidates": [_cand(949, "Heat", 1995)]}}
+        seen = []
+
+        def fake_yt(video_id, dest_dir, **kw):
+            seen.append((video_id, dest_dir))
+            return _write(os.path.join(dest_dir, f"{video_id}.mkv"), self.MKV)
+        hal.download_youtube = fake_yt
+        hal.do_link_download("k1", 949, msg_id=7)
+        self.assertEqual(seen[0][0], "AbCdEfGhIjK")
+        self.assertTrue(seen[0][1].startswith(self.staging()))
+        self.assertTrue(os.path.isfile(self.final()))
+        self.assertIn("1080p", self.edited[0][1])
+
+    def test_mega_uses_megadl(self):
+        fc = hal._file("MEGA", size=len(self.MKV), method="mega", ref="https://mega.nz/file/abcdefgh#k")
+        self.requests["pending_links"] = {"k1": {"file": fc, "candidates": [_cand(949, "Heat", 1995)]}}
+        cmds = []
+
+        def runner(cmd, **kw):
+            cmds.append(cmd)
+            _write(os.path.join(cmd[cmd.index("--path") + 1], "Heat.1995.mkv"), self.MKV)
+            return _Proc(0)
+        with patch.object(hal, "download_mega", side_effect=lambda url, dest: self._download_mega(url, dest, runner=runner)):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertEqual(cmds[0][0], "megadl")
+        self.assertTrue(os.path.isfile(self.final()))
+
+    def test_mega_executable_is_deleted(self):
+        fc = hal._file("MEGA", size=10, method="mega", ref="https://mega.nz/file/abcdefgh#k")
+        self.requests["pending_links"] = {"k1": {"file": fc, "candidates": [_cand(949, "Heat", 1995)]}}
+
+        def runner(cmd, **kw):
+            _write(os.path.join(cmd[cmd.index("--path") + 1], "Heat.mkv.exe"), b"MZ")
+            return _Proc(0)
+        with patch.object(hal, "download_mega", side_effect=lambda url, dest: self._download_mega(url, dest, runner=runner)):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertIn("file_name", self.last_text())
+        self.assertFalse(os.path.exists(self.staging()))
+
+    @property
+    def _download_mega(self):
+        return TestDoLinkDownload._real_download_mega
+
+    def test_subtitles_next_to_the_film(self):
+        fc = self.pending(size=len(self.MKV))
+        sub = hal._file("Google Drive", name="Heat.it.srt", url="https://cdn.example/Heat.it.srt")
+        fc["subtitles"] = [sub, hal._file("x", name="evil.srt.exe", url="https://cdn.example/e")]
+        self.requests["pending_links"]["k1"]["file"] = fc
+        srt = b"1\n00:00:01,000 --> 00:00:02,000\nCiao\n"
+
+        def urlopen(req, timeout=60):
+            if req.full_url.endswith(".srt"):
+                return _FakeResponse(srt, {"Content-Type": "application/x-subrip"})
+            if req.full_url.endswith("/e"):
+                raise AssertionError("executable subtitle must not be downloaded")
+            return _FakeResponse(self.MKV, {"Content-Type": "video/x-matroska"})
+        with patch.object(hal, "safe_urlopen", side_effect=urlopen):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertTrue(os.path.isfile(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Heat (1995)", "Heat (1995).it.srt")))
+        self.assertIn("IT", self.last_text())
+
+    def test_uses_radarr_folder_and_skips_films_already_there(self):
+        self.pending()
+        with patch.object(hal, "_radarr_movie_folder", return_value=("Heat (1995)", True)), \
+             patch.object(hal, "safe_urlopen", side_effect=AssertionError("no download")):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertIn("già in libreria", self.last_text())
+
+    def test_installs_into_radarr_folder_name(self):
+        self.pending()
+        with patch.object(hal, "_radarr_movie_folder", return_value=("Heat Radarr Name (1995)", False)), \
+             patch.object(hal, "install_to_library", return_value="/x") as inst, self.serve(self.MKV):
+            hal.do_link_download("k1", 949, msg_id=7)
+        self.assertEqual(inst.call_args.kwargs["folder_name"], "Heat Radarr Name (1995)")
+
+    def test_expired_request(self):
+        hal.do_link_download("missing", 949, msg_id=7)
+        self.assertIn("scaduta", self.last_text())
+
+
+TestDoLinkDownload._real_download_mega = staticmethod(hal.download_mega)
 
 
 class TestPastedLinkEntryPoints(_LinkFlowFixture):
@@ -7475,11 +8488,21 @@ class TestPastedLinkEntryPoints(_LinkFlowFixture):
             hal.process_callbacks({"last_offset": 0}, set())
         self.assertEqual(hal.download_queue.get_nowait()["text"], "https://e.com/AbC/Film.MKV")
 
-    def test_pick_button_queues_download(self):
+    def test_buttons_queue_jobs(self):
         self.requests["pending_links"] = {"k1": {"candidates": [_cand(949, "Heat", 1995)]}}
         hal.handle_link_callback("link_pick", "k1:949", "cb", 7)
-        job = hal.download_queue.get_nowait()
-        self.assertEqual((job["type"], job["key"], job["tmdb_id"]), ("link_download", "k1", 949))
+        hal.handle_link_callback("link_src", "k1:1", "cb", 7)
+        hal.handle_link_callback("link_keep", "k1:949", "cb", 7)
+        types_ = [hal.download_queue.get_nowait()["type"] for _ in range(3)]
+        self.assertEqual(types_, ["link_download", "link_source", "link_install"])
+
+    def test_keep_button_goes_through_callback_dispatch(self):
+        self.requests["pending_links"] = {"k1": {"candidates": []}}
+        update = {"update_id": 1, "callback_query": {"id": "cb", "data": "link_keep:k1:949",
+                                                     "message": {"message_id": 7, "chat": {"id": int(hal.TELEGRAM_CHAT_ID)}}}}
+        with patch.object(hal, "tg_get_updates", return_value=[update]), patch.object(hal, "save_state"):
+            hal.process_callbacks({"last_offset": 0, "asked": {}}, set())
+        self.assertEqual(hal.download_queue.get_nowait()["type"], "link_install")
 
     def test_cancel_button_drops_request(self):
         self.requests["pending_links"] = {"k1": {"candidates": []}}
@@ -7492,359 +8515,30 @@ class TestPastedLinkEntryPoints(_LinkFlowFixture):
         self.assertTrue(hal.download_queue.empty())
 
     def test_queue_dispatches_link_jobs(self):
-        with patch.object(hal, "do_link") as dl, patch.object(hal, "do_link_download") as dd:
+        with patch.object(hal, "do_link") as dl, patch.object(hal, "do_link_download") as dd, \
+             patch.object(hal, "do_link_source") as ds, patch.object(hal, "do_link_install") as di:
             hal._process_queue_job({"type": "link", "text": "https://e.com", "msg_id": 3}, {})
             hal._process_queue_job({"type": "link_download", "key": "k", "tmdb_id": 9, "msg_id": 3}, {})
+            hal._process_queue_job({"type": "link_source", "key": "k", "index": 1, "msg_id": 3}, {})
+            hal._process_queue_job({"type": "link_install", "key": "k", "tmdb_id": 9, "msg_id": 3}, {})
         dl.assert_called_once_with("https://e.com", progress_msg_id=3)
         dd.assert_called_once_with("k", 9, msg_id=3)
+        ds.assert_called_once_with("k", 1, msg_id=3)
+        di.assert_called_once_with("k", 9, msg_id=3)
 
 
-class TestXPostLinks(unittest.TestCase):
-    def test_fetch_x_post_returns_text_and_links(self):
-        html_body = ('<blockquote><p>Il film completo di Heat: <a href="https://t.co/abc">drive.google.com/file/d/…</a>'
-                     ' <a href="https://twitter.com/hashtag/cinema">#cinema</a></p>&mdash; Tizio '
-                     '<a href="https://twitter.com/tizio/status/1">1 gen</a></blockquote>')
-        body = json.dumps({"html": html_body}).encode()
-        out = hal.fetch_x_post("https://x.com/tizio/status/1", opener=lambda req, timeout=20: _FakeResponse(body))
-        self.assertIn("Il film completo di Heat", out["text"])
-        self.assertEqual(out["links"][0], "https://t.co/abc")
-
-    def test_fetch_x_post_failure(self):
-        def boom(req, timeout=20):
-            raise urllib.error.URLError("down")
-        self.assertEqual(hal.fetch_x_post("https://x.com/a/status/1", opener=boom), {"text": "", "links": []})
-
-    def test_resolve_tco_from_redirect(self):
-        def opener(req, timeout=15):
-            raise urllib.error.HTTPError(req.full_url, 301, "Moved", {"Location": "https://dropbox.com/s/x/Heat.1995.mkv?dl=0"}, None)
-        self.assertEqual(hal.resolve_short_link("https://t.co/abc", opener=opener),
-                         "https://dropbox.com/s/x/Heat.1995.mkv?dl=0")
-
-    def test_resolve_tco_from_meta_refresh(self):
-        page = b'<head><META http-equiv="refresh" content="0;URL=https://archive.org/details/heat"></head>'
-        self.assertEqual(hal.resolve_short_link("https://t.co/abc", opener=lambda req, timeout=15: _FakeResponse(page)),
-                         "https://archive.org/details/heat")
-
-    def test_resolve_leaves_other_links_and_failures(self):
-        self.assertEqual(hal.resolve_short_link("https://e.com/a"), "https://e.com/a")
-        def boom(req, timeout=15):
-            raise urllib.error.URLError("dns")
-        self.assertEqual(hal.resolve_short_link("https://t.co/zz", opener=boom), "https://t.co/zz")
-
-    def test_find_download_sources(self):
-        def prober(url, read_page=True):
-            self.assertFalse(read_page)
-            if "drive.usercontent" in url:
-                return {"kind": "direct", "final_url": url, "filename": "Heat.1995.mkv", "size": 9, "html": None}
-            return {"kind": "page", "final_url": url, "filename": None, "size": None, "html": None}
-        links = ["https://drive.google.com/file/d/ID1/view", "https://archive.org/details/heat_1995",
-                 "https://www.repubblica.it/articolo", "https://x.com/a/status/2", "https://twitter.com/hashtag/x"]
-        sources = hal.find_download_sources(links, resolver=lambda u: u, prober=prober)
-        self.assertEqual([s["kind"] for s in sources], ["drive", "archive"])
-        self.assertEqual(sources[0]["drive_id"], "ID1")
-
-    def test_find_download_sources_unreachable_link(self):
-        def prober(url, read_page=True):
-            raise urllib.error.URLError("dns")
-        self.assertEqual(hal.find_download_sources(["https://e.com/article"], resolver=lambda u: u, prober=prober), [])
-        sources = hal.find_download_sources(["https://e.com/Heat.1995.mkv"], resolver=lambda u: u, prober=prober)
-        self.assertEqual(sources[0]["kind"], "direct")
-
-
-class TestXPostWithFiles(_LinkFlowFixture):
-    def _file_source(self, name, url="https://dropbox.com/s/a/f"):
-        return {"url": url, "kind": "direct",
-                "probe": {"kind": "direct", "final_url": url + "?dl=1", "filename": name, "size": 9, "html": None}}
-
-    def test_post_with_one_file_downloads_it_not_radarr(self):
-        hal.fetch_x_post = lambda url: {"text": "Ecco il film", "links": ["https://t.co/a"]}
-        hal.find_download_sources = lambda links: [self._file_source("Heat.1995.mkv")]
+class TestLinkLogs(_LinkFlowFixture):
+    def test_tokens_never_logged(self):
         hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
-        calls = []
-        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
-            hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
-        self.assertEqual(calls, [949])
-        self.assertEqual(self.releases, [])
+        hal.fill_file_details = lambda fc: fc.update(size=2 * 1024 ** 3, content_type="video/x-matroska") or fc
+        calls, p = self.downloads()
+        with self.assertLogs(hal.log, level="INFO") as logs, p:
+            hal.do_link("https://cdn.example/Heat.1995.mkv?token=SECRET123", progress_msg_id=7)
+        joined = "\n".join(logs.output)
+        self.assertNotIn("SECRET123", joined)
+        self.assertIn("host=cdn.example", joined)
+        self.assertIn("verdict=ok", joined)
 
-    def test_post_text_names_the_film_when_file_name_does_not(self):
-        hal.fetch_x_post = lambda url: {"text": "Stasera Perfect Days di Wenders, eccolo", "links": ["https://t.co/a"]}
-        hal.find_download_sources = lambda links: [self._file_source("video.mp4")]
-        hal.ask_llm_for_films = lambda text, opener=None: [{"title": "Perfect Days", "year": 2023}] if "Wenders" in text else []
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(976893, "Perfect Days", 2023)]
-        calls = []
-        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
-            hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
-        self.assertEqual(calls, [976893])
-
-    def test_user_hint_wins_over_post(self):
-        hal.fetch_x_post = lambda url: {"text": "Un altro film", "links": ["https://t.co/a"]}
-        hal.find_download_sources = lambda links: [self._file_source("video.mp4")]
-        hal.ask_llm_for_films = lambda text, opener=None: self.fail("hint given, no LLM")
-        seen = []
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: (seen.append(q), [_cand(3, "Il sorpasso", 1962)])[1]
-        with patch.object(hal, "do_link_download"):
-            hal.do_link("https://x.com/a/status/1 Il sorpasso 1962", progress_msg_id=7)
-        self.assertEqual(seen, ["Il sorpasso"])
-
-    def test_post_with_several_files_asks_which(self):
-        hal.fetch_x_post = lambda url: {"text": "Due versioni", "links": ["https://t.co/a", "https://t.co/b"]}
-        hal.find_download_sources = lambda links: [self._file_source("Heat.1995.mkv"),
-                                                   {"url": "https://archive.org/details/heat", "kind": "archive", "probe": None}]
-        with patch.object(hal, "do_link_download", side_effect=AssertionError("must ask first")):
-            hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
-        rows = self.edited[-1][2]["reply_markup"]["inline_keyboard"]
-        self.assertEqual([r[0]["callback_data"].split(":")[0] for r in rows], ["link_src", "link_src", "link_cancel"])
-        self.assertIn("Heat.1995.mkv", rows[0][0]["text"])
-        self.assertIn("archive.org", rows[1][0]["text"])
-        key = rows[0][0]["callback_data"].split(":")[1]
-        self.assertEqual(len(self.requests["pending_links"][key]["sources"]), 2)
-
-    def test_picking_a_file_routes_it(self):
-        self.requests["pending_links"] = {"k1": {"sources": [self._file_source("Heat.1995.mkv")],
-                                                 "post_text": "", "user_hints": []}}
-        hal.handle_link_callback("link_src", "k1:0", "cb", 7)
-        job = hal.download_queue.get_nowait()
-        self.assertEqual((job["type"], job["key"], job["index"]), ("link_source", "k1", 0))
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [_cand(949, "Heat", 1995)]
-        calls = []
-        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
-            hal._process_queue_job(job, {})
-        self.assertEqual(calls, [949])
-        self.assertNotIn("k1", self.requests["pending_links"])
-
-    def test_picking_expired_source(self):
-        hal.do_link_source("gone", 0, msg_id=7)
-        self.assertIn("scaduta", self.last_text())
-
-    def test_post_without_files_still_goes_to_radarr(self):
-        hal.fetch_x_post = lambda url: {"text": "Che film", "links": ["https://t.co/a"]}
-        hal.resolve_short_link = lambda url, opener=None: "https://www.imdb.com/title/tt0113277/"
-        hal.find_download_sources = lambda links: []
-        with patch.object(hal, "tmdb_movie_by_imdb_id", return_value=_cand(949, "Heat", 1995)):
-            hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
-        self.assertEqual(self.releases[0][1], 949)
-
-    def test_file_unrecognised_anywhere_asks_for_title(self):
-        hal.fetch_x_post = lambda url: {"text": "guardate qua", "links": ["https://t.co/a"]}
-        hal.find_download_sources = lambda links: [self._file_source("video.mp4")]
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: []
-        with patch.object(hal, "do_link_download", side_effect=AssertionError("unknown film")):
-            hal.do_link("https://x.com/a/status/1", progress_msg_id=7)
-        self.assertIn("non scarico niente", self.last_text())
-
-
-_DRIVE_FOLDER_HTML = (
-    '<div class="flip-entries">'
-    '<div class="flip-entry" id="entry-VID1" tabindex="0" role="link"><div class="flip-entry-info">'
-    '<a href="https://drive.google.com/file/d/VID1/view?usp=drive_web"><div class="flip-entry-title">'
-    'Tardes de Soledad (2024) 1080p.mkv</div></a></div></div>'
-    '<div class="flip-entry" id="entry-SUB1"><div class="flip-entry-title">Tardes.de.Soledad.ITA.srt</div></div>'
-    '<div class="flip-entry" id="entry-TXT1"><div class="flip-entry-title">info &amp; credits.txt</div></div>'
-    '</div>')
-
-_DRIVE_CONFIRM_HTML = (
-    '<form id="download-form" action="https://drive.usercontent.google.com/download" method="get">'
-    '<input type="submit" id="uc-download-link" value="Download anyway"/>'
-    '<input type="hidden" name="id" value="VID1"><input type="hidden" name="export" value="download">'
-    '<input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="u-123"></form>')
-
-
-class TestDriveLinks(unittest.TestCase):
-    def test_folder_and_file_ids(self):
-        self.assertEqual(hal.drive_folder_id("https://drive.google.com/drive/folders/1RBm_x-Q?usp=sharing"), "1RBm_x-Q")
-        self.assertEqual(hal.drive_folder_id("https://drive.google.com/drive/u/0/folders/ABC"), "ABC")
-        self.assertIsNone(hal.drive_folder_id("https://example.com/drive/folders/ABC"))
-        self.assertEqual(hal.drive_file_id("https://drive.google.com/file/d/F1/view?usp=sharing"), "F1")
-        self.assertEqual(hal.drive_file_id("https://drive.google.com/uc?export=download&id=F2"), "F2")
-        self.assertIsNone(hal.drive_file_id("https://drive.google.com/drive/folders/ABC"))
-
-    def test_classify(self):
-        self.assertEqual(hal.classify_link("https://drive.google.com/drive/folders/ABC?usp=sharing"), "drive_folder")
-        self.assertEqual(hal.classify_link("https://drive.google.com/file/d/F1/view"), "drive_file")
-
-    def test_list_folder(self):
-        files = hal.list_drive_folder("FOLDER", opener=lambda req, timeout=20: _FakeResponse(_DRIVE_FOLDER_HTML.encode()))
-        self.assertEqual(files, [{"id": "VID1", "name": "Tardes de Soledad (2024) 1080p.mkv"},
-                                 {"id": "SUB1", "name": "Tardes.de.Soledad.ITA.srt"},
-                                 {"id": "TXT1", "name": "info & credits.txt"}])
-
-    def test_folder_sources_keep_videos_and_carry_subtitles(self):
-        lister = lambda fid: [{"id": "VID1", "name": "Film (2024).mkv"}, {"id": "SUB1", "name": "Film.ITA.srt"},
-                              {"id": "TXT1", "name": "readme.txt"}]
-        sources = hal.drive_folder_sources("https://drive.google.com/drive/folders/F", lister=lister)
-        self.assertEqual([(s["kind"], s["drive_id"], s["name"]) for s in sources], [("drive", "VID1", "Film (2024).mkv")])
-        self.assertEqual(sources[0]["subtitles"], [{"id": "SUB1", "name": "Film.ITA.srt"}])
-
-    def test_unreadable_folder(self):
-        def boom(fid):
-            raise urllib.error.HTTPError("u", 404, "nf", {}, None)
-        self.assertEqual(hal.drive_folder_sources("https://drive.google.com/drive/folders/F", lister=boom), [])
-
-    def test_small_file_downloads_directly(self):
-        direct = {"kind": "direct", "final_url": "https://u/1", "filename": "a.mkv", "size": 5, "html": None}
-        self.assertEqual(hal.resolve_drive_download("F", prober=lambda url, read_page=True: direct), direct)
-
-    def test_large_file_confirm_page_uses_uuid(self):
-        calls = []
-
-        def prober(url, read_page=True):
-            calls.append(url)
-            if "uuid=" not in url:
-                return {"kind": "page", "final_url": url, "filename": None, "size": None, "html": _DRIVE_CONFIRM_HTML}
-            return {"kind": "direct", "final_url": url, "filename": "Tardes de Soledad (2024) 1080p.mkv",
-                    "size": 5762482952, "html": None}
-        out = hal.resolve_drive_download("VID1", prober=prober)
-        self.assertEqual(out["size"], 5762482952)
-        query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(calls[1]).query))
-        self.assertEqual(query, {"id": "VID1", "export": "download", "confirm": "t", "uuid": "u-123"})
-
-    def test_quota_page_raises_quota_error(self):
-        def prober(url, read_page=True):
-            if "uuid=" not in url:
-                return {"kind": "page", "final_url": url, "filename": None, "size": None, "html": _DRIVE_CONFIRM_HTML}
-            return {"kind": "page", "final_url": url, "filename": None, "size": None,
-                    "html": "<!DOCTYPE html><html><head><title>Google Drive - Quota exceeded</title>"}
-        with self.assertRaisesRegex(hal.CercaDownloadError, hal._DRIVE_QUOTA_ERROR):
-            hal.resolve_drive_download("VID1", prober=prober)
-
-    def test_probe_first_byte_only_reads_total_size(self):
-        seen = {}
-
-        def opener(req, timeout=20):
-            seen.update(req.headers)
-            return _FakeResponse(b"\x1a", {"Content-Type": "application/octet-stream", "Content-Length": "1",
-                                            "Content-Range": "bytes 0-0/5762482952",
-                                            "Content-Disposition": 'attachment; filename="Film (2024).mkv"'})
-        out = hal.probe_link("https://drive.usercontent.google.com/download?id=x", opener=opener, first_byte_only=True)
-        self.assertEqual(seen.get("Range"), "bytes=0-0")
-        self.assertEqual((out["kind"], out["size"]), ("direct", 5762482952))
-
-    def test_private_file_raises(self):
-        page = {"kind": "page", "final_url": "x", "filename": None, "size": None, "html": "<html>Sign in</html>"}
-        with self.assertRaises(hal.CercaDownloadError):
-            hal.resolve_drive_download("F", prober=lambda url, read_page=True: page)
-
-    def test_subtitle_language(self):
-        self.assertEqual(hal._subtitle_lang("Film.ITA.srt"), "it")
-        self.assertEqual(hal._subtitle_lang("Film (2024).en.srt"), "en")
-        self.assertEqual(hal._subtitle_lang("Film.srt"), "und")
-
-
-class TestDriveFlow(_LinkFlowFixture):
-    FOLDER = "https://drive.google.com/drive/folders/1RBmL8QrIb_9xwWGcs-FDUqtFPxD_AQhB?usp=sharing"
-
-    def setUp(self):
-        super().setUp()
-        self._orig_drive = {k: getattr(hal, k) for k in ["list_drive_folder", "resolve_drive_download"]}
-        hal.resolve_drive_download = lambda fid, prober=None: {
-            "kind": "direct", "final_url": f"https://drive.usercontent.google.com/download?id={fid}&uuid=u",
-            "filename": "Tardes de Soledad (2024) 1080p.mkv" if fid == "VID1" else f"{fid}.mkv",
-            "size": 5762482952, "html": None}
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: [
-            _cand(975324, "Afternoons of Solitude", 2025, original_title="Tardes de soledad")]
-
-    def tearDown(self):
-        for k, v in self._orig_drive.items():
-            setattr(hal, k, v)
-        super().tearDown()
-
-    def test_folder_with_one_film_is_downloaded_not_sent_to_radarr(self):
-        hal.list_drive_folder = lambda fid: [{"id": "VID1", "name": "Tardes de Soledad (2024) 1080p.mkv"}]
-        calls = []
-        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append((key, tmdb_id))):
-            hal.do_link(self.FOLDER, progress_msg_id=7)
-        self.assertEqual(calls[0][1], 975324)
-        self.assertEqual(self.releases, [])
-        entry = self.requests["pending_links"][calls[0][0]]
-        self.assertEqual(entry["drive_id"], "VID1")
-
-    def test_folder_with_two_films_asks(self):
-        hal.list_drive_folder = lambda fid: [{"id": "VID1", "name": "A (2024).mkv"}, {"id": "VID2", "name": "B (2020).mp4"}]
-        with patch.object(hal, "do_link_download", side_effect=AssertionError("must ask")):
-            hal.do_link(self.FOLDER, progress_msg_id=7)
-        rows = self.edited[-1][2]["reply_markup"]["inline_keyboard"]
-        self.assertEqual([r[0]["callback_data"].split(":")[0] for r in rows], ["link_src", "link_src", "link_cancel"])
-        self.assertIn("Drive", self.edited[-1][1])
-
-    def test_folder_without_videos_explains_and_skips_radarr(self):
-        hal.list_drive_folder = lambda fid: [{"id": "D1", "name": "notes.pdf"}]
-        hal.do_link(self.FOLDER, progress_msg_id=7)
-        self.assertIn("non trovo video", self.last_text())
-        self.assertEqual(self.releases, [])
-
-    def test_x_post_with_drive_folder(self):
-        hal.fetch_x_post = lambda url: {"text": "Tardes de soledad (2024) Dir. Albert Serra 1080p",
-                                        "links": ["https://t.co/abc"]}
-        hal.resolve_short_link = lambda url, opener=None: self.FOLDER
-        hal.list_drive_folder = lambda fid: [{"id": "VID1", "name": "Tardes de Soledad (2024) 1080p.mkv"}]
-        seen, calls = [], []
-        hal.tmdb_search_movies = lambda q, year=None, limit=5: (seen.append((q, year)), [
-            _cand(975324, "Afternoons of Solitude", 2025, original_title="Tardes de soledad")])[1]
-        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
-            hal.do_link("https://x.com/siesdarius/status/2129367081460359367?s=52", progress_msg_id=7)
-        self.assertEqual(seen[0], ("Tardes de Soledad", 2024))
-        self.assertEqual(calls, [975324])
-        self.assertEqual(self.releases, [])
-
-    def test_single_drive_file_link(self):
-        calls = []
-        with patch.object(hal, "do_link_download", side_effect=lambda key, tmdb_id, msg_id=None: calls.append(tmdb_id)):
-            hal.do_link("https://drive.google.com/file/d/VID1/view?usp=sharing", progress_msg_id=7)
-        self.assertEqual(calls, [975324])
-
-    def test_private_drive_file_is_reported(self):
-        def private(fid, prober=None):
-            raise hal.CercaDownloadError("Google Drive did not hand over the file")
-        hal.resolve_drive_download = private
-        hal.do_link("https://drive.google.com/file/d/VID1/view", progress_msg_id=7)
-        self.assertIn("Google Drive non mi dà il file", self.last_text())
-        self.assertEqual(self.releases, [])
-
-    def test_quota_exceeded_is_explained(self):
-        def quota(fid, prober=None):
-            raise hal.CercaDownloadError(hal._DRIVE_QUOTA_ERROR)
-        hal.resolve_drive_download = quota
-        hal.do_link(self.FOLDER, progress_msg_id=7)
-        self.assertIn("24 ore", self.last_text())
-        self.assertEqual(self.releases, [])
-
-    def test_quota_page_saved_instead_of_film_is_explained(self):
-        self.requests["pending_links"] = {"k1": {
-            "file_url": "https://old", "drive_id": "VID1", "filename": "F.mkv", "size": 4, "subtitles": [],
-            "candidates": [_cand(975324, "Afternoons of Solitude", 2025)]}}
-
-        def fake_download(url, dest, progress_cb=None, opener=None, **k):
-            with open(dest, "w") as f:
-                f.write("<!DOCTYPE html><html><head><title>Google Drive - Quota superata</title></head></html>")
-            return dest
-        with patch.object(hal, "download_archive_org", side_effect=fake_download):
-            hal.do_link_download("k1", 975324, msg_id=7)
-        self.assertIn("24 ore", self.last_text())
-        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Afternoons of Solitude (2025)")))
-
-    def test_download_uses_fresh_drive_url_and_saves_subtitles(self):
-        self.requests["pending_links"] = {"k1": {
-            "file_url": "https://old", "drive_id": "VID1", "filename": "Tardes de Soledad (2024) 1080p.mkv",
-            "size": 4, "subtitles": [{"id": "SUB1", "name": "Tardes.ITA.srt"}],
-            "candidates": [_cand(975324, "Afternoons of Solitude", 2025)]}}
-        urls = []
-
-        def fake_download(url, dest, progress_cb=None, opener=None, **k):
-            urls.append(url)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "wb") as f:
-                f.write(b"1\n00:00:01,000 --> 00:00:02,000\nciao\n" if dest.endswith(".srt") else b"\x1aE\xdf\xa3mkv")
-            if progress_cb:
-                progress_cb(4, 4)
-            return dest
-        with patch.object(hal, "download_archive_org", side_effect=fake_download), \
-             patch.object(hal, "remux_to_mkv", side_effect=AssertionError("mkv needs no remux")):
-            hal.do_link_download("k1", 975324, msg_id=7)
-        self.assertTrue(urls[0].startswith("https://drive.usercontent.google.com/download?id=VID1"))
-        folder = os.path.join(hal.CERCA_DOWNLOAD_DIR, "Afternoons of Solitude (2025)")
-        self.assertEqual(sorted(os.listdir(folder)),
-                         ["Afternoons of Solitude (2025).it.srt", "Afternoons of Solitude (2025).mkv"])
-        self.assertIn("sottotitoli: IT", self.last_text())
 
 
 if __name__ == "__main__":
