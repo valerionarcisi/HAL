@@ -3,6 +3,13 @@
 ## Project Overview
 Telegram-interactive Italian subtitle downloader. Scans media folders, finds videos missing Italian subs, asks via Telegram whether to download them, and saves them with the correct filename. Runs as a long-lived Docker container.
 
+## Design principle: command first, then the no-command adapter
+HAL keeps a narrow interface: the user mostly just sends or forwards something (a link, a file, a few words) and HAL works out what it is. Every new feature is built in this order:
+1. **The command.** The feature ships first as an explicit Telegram command (canonical Italian name + English aliases, in the alias registry and `/aiuto`), complete, tested, and usable on its own.
+2. **The adapter.** Only then add the adapter that reaches the same command without typing it: the link/message router recognises the input, says in one line what it understood, and offers the destinations as buttons (most likely first, marked ✓). Nothing starts without the user's tap.
+
+The adapter calls the command's own code path; it never duplicates the feature's logic. Commands always stay available as the shortcut/override.
+
 ## Architecture
 Single-file Python 3 application (`hal.py`). External deps: `ffmpeg` (audio detection via ffprobe), `ffsubsync` (subtitle-to-audio sync). Two subtitle providers: **Subdl.com** (primary, no VIP placeholders) and **OpenSubtitles.org** (fallback). Translation pipeline: **DeepL** (cue-by-cue, no truncation) → optional **Claude Haiku polish** pass that rewrites only unnatural lines → falls back to full **Claude Sonnet** translation if DeepL is unavailable. Both `.en.srt` and `.it.srt` are saved. Containerized via `Dockerfile` (python:3.11-slim + gcc for webrtcvad build).
 

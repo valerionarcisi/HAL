@@ -91,6 +91,7 @@ These are non-negotiable. If you are about to do any of these, stop and ask.
 
 ## 4. Workflow — every change
 
+0. **New feature? Command first, then the no-command adapter** (Valerio's rule, see `AGENTS.md` → "Design principle"). Build and test the explicit Telegram command first; only then add the router adapter that recognises the input, says what it understood, and offers the destinations as buttons, calling the command's own code path. Nothing starts without a tap, and commands stay as shortcuts. Keep the interface narrow.
 1. **Read** `SPEC.md` for the feature you're touching. If the spec is silent, the implementation is authoritative.
 2. **Read the relevant function(s)** in `hal.py` end-to-end before editing. Functions are big; partial edits cause silent breakage.
 3. **Write the test first** in `test_hal.py` (mirror the existing style: stdlib only, mock HTTP via `unittest.mock`, patch `/config` paths to a temp dir).
