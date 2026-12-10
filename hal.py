@@ -170,6 +170,19 @@ MEDIA_SERVER_SUB_GRACE_MINUTES = int(os.environ.get("MEDIA_SERVER_SUB_GRACE_MINU
 
 # Subtitle sync validation
 SYNC_MIN_SCORE = 800  # ffsubsync score threshold — reject subs that don't match the video
+# A sub from another film can still sync with a high score (ffsubsync stretches
+# and shifts it): after the sync its last line must end within the video
+# (+10%, +5 s), and a strong framerate change together with a big shift is refused
+# when the score is borderline (a real PAL sync can shift a lot but scores far higher).
+SUB_DURATION_TOLERANCE = 0.10
+SUB_SUSPECT_FPS_DELTA = 0.01
+SUB_SUSPECT_OFFSET = 30.0
+SUB_SUSPECT_MAX_SCORE = 2 * SYNC_MIN_SCORE
+# Valerio's own films: HAL never looks for, syncs, translates or cleans subtitles in
+# these folders, and never asks about them. A `.hal-ignore` file in any film or
+# series folder does the same.
+PROTECTED_FOLDERS = ("Non fa ridere (2026)", "Caramella (2025) [tmdbid=1759979]")
+PROTECT_MARKER = ".hal-ignore"
 
 # Video extensions
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".wmv", ".ts"}
@@ -1088,7 +1101,20 @@ def has_italian_audio(video_path):
     return False
 
 
+def is_protected(filepath):
+    """Valerio's own works (PROTECTED_FOLDERS or a .hal-ignore marker): hands off."""
+    folder = get_series_folder(filepath)
+    if folder.lower() in (f.lower() for f in PROTECTED_FOLDERS):
+        return True
+    for base in (FILMS_PATH, SERIES_PATH):
+        if filepath.startswith(base + os.sep) and os.path.exists(os.path.join(base, folder, PROTECT_MARKER)):
+            return True
+    return False
+
+
 def is_excluded(filepath, excludes):
+    if is_protected(filepath):
+        return True
     folder = get_series_folder(filepath)
     for exc in excludes:
         if folder.lower() == exc.lower():
@@ -1466,8 +1492,11 @@ class SubdlClient:
             trace.append({"provider": "Subdl", "lang": lang_label,
                           "method": "imdb", "query": "(non risolto)", "results": 0})
 
-        # 2. Search by name cascade
-        queries = get_search_queries(video_path)
+        # 2. Search by name cascade — only for an identified film: without an
+        # IMDb id the name search returns other films' subtitles.
+        queries = get_search_queries(video_path) if imdb_id else []
+        if not imdb_id:
+            log.info("  Subdl: film not identified, no search by name")
         for query in queries:
             time.sleep(DELAY_BETWEEN_API_CALLS)
             results = self.search(query, language=language, season=season, episode=episode)
@@ -3496,6 +3525,9 @@ def sync_subtitle(video_path, srt_path, min_score=0, speech_ref=None, save_speec
     to `video_path` (ffsubsync's own naming: same basename, .npz extension) —
     the caller is responsible for locating and cleaning it up."""
     import subprocess, re as _re, tempfile, shutil
+    if is_protected(video_path):
+        log.info(f"  Protected folder, sync skipped: {os.path.basename(srt_path)}")
+        return False
     try:
         tmp_out = tempfile.mktemp(suffix=".srt", prefix="ffsync_")
         tmp_log = tempfile.mktemp(suffix=".log", prefix="ffsync_")
@@ -3519,6 +3551,12 @@ def sync_subtitle(video_path, srt_path, min_score=0, speech_ref=None, save_speec
                 log.warning(f"  ffsubsync score too low ({score:.1f} < {min_score}), rejecting sync")
                 os.remove(tmp_out)
                 return {"ok": False, "score": score, "offset": offset, "fps_scale": fps}
+            mismatch = subtitle_mismatch(tmp_out, video_path, fps, offset, score=score)
+            if mismatch:
+                # Another film's sub: a good score does not save it.
+                log.warning(f"  subtitle does not fit the video ({mismatch}), rejecting: {os.path.basename(srt_path)}")
+                os.remove(tmp_out)
+                return {"ok": False, "score": score, "offset": offset, "fps_scale": fps, "mismatch": mismatch}
             shutil.move(tmp_out, srt_path)
             log.info(f"  🔄 Synced: {os.path.basename(srt_path)} (score: {score:.0f}, offset: {offset}s, fps_scale: {fps})")
             return {"ok": True, "score": score, "offset": offset, "fps_scale": fps}
@@ -3535,6 +3573,40 @@ def sync_subtitle(video_path, srt_path, min_score=0, speech_ref=None, save_speec
             except:
                 pass
     return False
+
+
+_SRT_TIME_RE = re.compile(r"(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})")
+
+
+def srt_last_end_seconds(path):
+    """End of the last subtitle line, in seconds (None if unreadable)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    except OSError:
+        return None
+    ends = [int(m[4]) * 3600 + int(m[5]) * 60 + int(m[6]) + int(m[7].ljust(3, "0")) / 1000
+            for m in _SRT_TIME_RE.findall(text)]
+    return max(ends) if ends else None
+
+
+def subtitle_mismatch(srt_path, video_path, fps_scale=None, offset=None, duration=None, score=None):
+    """Why a (synced) sub cannot belong to this video, or None.
+    duration: video length in seconds (ffprobe when not given)."""
+    try:
+        fps = float(fps_scale)
+        shift = float(offset)
+    except (TypeError, ValueError):
+        fps, shift = 1.0, 0.0
+    if (abs(fps - 1) > SUB_SUSPECT_FPS_DELTA and abs(shift) > SUB_SUSPECT_OFFSET
+            and score is not None and score < SUB_SUSPECT_MAX_SCORE):
+        return f"framerate ×{fps:.3f} con spostamento di {shift:.0f}s"
+    if duration is None:
+        duration = probe_media(video_path).get("duration")
+    last = srt_last_end_seconds(srt_path)
+    if duration and last and last > duration * (1 + SUB_DURATION_TOLERANCE) + 5:
+        return f"sottotitoli lunghi {_format_duration(last)}, video {_format_duration(duration)}"
+    return None
 
 
 def validate_sync(video_path, content_bytes, dest_path, speech_ref=None, save_speech=False):
@@ -3572,7 +3644,10 @@ def validate_sync(video_path, content_bytes, dest_path, speech_ref=None, save_sp
         pass
 
     if result and not result.get("ok"):
-        log.warning(f"  validate_sync: score {result.get('score', '?')} < {SYNC_MIN_SCORE}, discarding")
+        if result.get("mismatch"):
+            log.warning(f"  validate_sync: wrong film ({result['mismatch']}), discarding")
+        else:
+            log.warning(f"  validate_sync: score {result.get('score', '?')} < {SYNC_MIN_SCORE}, discarding")
         return result
 
     return False
@@ -4319,8 +4394,10 @@ def _cascade_search(client, video_path, language, file_hash=None, file_size=0, t
         trace.append({"provider": "OpenSubtitles", "lang": lang_label,
                       "method": "imdb", "query": "(non risolto)", "results": 0})
 
-    # 3. Name search cascade
-    queries = get_search_queries(video_path)
+    # 3. Name search cascade — only for an identified film (see Subdl).
+    queries = get_search_queries(video_path) if imdb_id else []
+    if not imdb_id:
+        log.info(f"  {lang_label}: film not identified, no search by name")
     for query in queries:
         time.sleep(DELAY_BETWEEN_API_CALLS)
         results = client.search_name(query, season, episode, language=language)
@@ -4531,6 +4608,9 @@ def _translate_and_save(eng_content, video_path, state, silent=False, skip_sync=
 
 
 def _translate_and_save_inner(eng_content, video_path, state, silent=False, skip_sync=False, progress_msg_id=None):
+    if is_protected(video_path):
+        log.info(f"  Protected folder, no translation: {os.path.basename(video_path)}")
+        return False
     if isinstance(eng_content, bytes):
         eng_text = eng_content.decode("utf-8", errors="ignore")
     elif isinstance(eng_content, str) and os.path.isfile(eng_content):
@@ -4591,6 +4671,16 @@ def _translate_and_save_inner(eng_content, video_path, state, silent=False, skip
         # free) we keep the file either way and just flag it — the score is
         # read below to decide whether to warn, not to reject.
         sync_result = sync_subtitle(video_path, sub_path)
+        if sync_result and sync_result.get("mismatch"):
+            log.warning(f"  Translated sub does not fit the video ({sync_result['mismatch']}), deleting it")
+            for wrong in (sub_path, os.path.splitext(video_path)[0] + ".en.srt"):
+                try:
+                    os.remove(wrong)
+                except OSError:
+                    pass
+            tg_send(f"⚠️ Ho buttato i sottotitoli di <b>{friendly_name(video_path)}</b>: sono di un altro film "
+                    f"({sync_result['mismatch']}).")
+            return False
         if sync_result and sync_result.get("score", 0) < SYNC_MIN_SCORE:
             log.warning(f"  Translated sub sync score low ({sync_result.get('score', 0):.0f} < {SYNC_MIN_SCORE}), keeping file anyway")
         elif not sync_result:
@@ -4679,6 +4769,9 @@ def do_download(video_path, state, silent=False, translate=True, trace=None):
     When translate=False, downloads EN sub but does NOT translate (saves money, user decides later).
     If trace is a list, it is populated with per-attempt search entries."""
     fname = os.path.basename(video_path)
+    if is_protected(video_path):
+        log.info(f"Protected folder, no subtitles touched: {fname}")
+        return False, None
     log.info(f"Downloading sub for: {fname}")
 
     # =================================================================
@@ -13286,6 +13379,8 @@ def do_sync(query, state, progress_msg_id=None):
                     continue
                 srt_path = os.path.join(root, f)
                 folder = get_series_folder(srt_path)
+                if is_protected(srt_path):
+                    continue
 
                 if not is_all and query_lower not in folder.lower() and query_lower not in f.lower():
                     continue
@@ -13355,6 +13450,8 @@ def do_cleanup(state, progress_msg_id=None):
                 suffix = split_sub_suffix(f)
                 if suffix:
                     srt_path = os.path.join(root, f)
+                    if is_protected(srt_path):
+                        continue
                     try:
                         with open(srt_path, "rb") as fh:
                             content = fh.read()

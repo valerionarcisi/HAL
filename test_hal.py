@@ -892,12 +892,26 @@ class TestCascadeSearchUnit(unittest.TestCase):
                 return []
         client = MockClient()
 
-        results = hal._cascade_search(
-            client, "/media/series/Test/Test.S01E01.mkv", "ita",
-            file_hash="abc123", file_size=1000
-        )
+        with patch.object(hal, "find_imdb_id", return_value="tt1234567"):
+            results = hal._cascade_search(
+                client, "/media/series/Test/Test.S01E01.mkv", "ita",
+                file_hash="abc123", file_size=1000
+            )
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["SubFileName"], "name_result.srt")
+
+    def test_unidentified_film_is_not_searched_by_name(self):
+        class MockClient:
+            token = "fake"
+            def search_hash(self, *a, **kw): return []
+            def search_imdb(self, *a, **kw): raise AssertionError("no imdb")
+            def search_name(self, *a, **kw): raise AssertionError("no name search")
+        trace = []
+        with patch.object(hal, "find_imdb_id", return_value=None):
+            results = hal._cascade_search(MockClient(), "/media/films/Non fa ridere (2026)/x.mp4", "ita",
+                                          file_hash="abc", file_size=1, trace=trace)
+        self.assertEqual(results, [])
+        self.assertNotIn("nome", [t["method"] for t in trace])
 
 
 class TestGroupBySeries(unittest.TestCase):
@@ -1694,10 +1708,11 @@ class TestSearchTrace(unittest.TestCase):
             def search_name(self, query, *a, **kw):
                 return [{"SubFileName": "x.srt"}] if query == "Test" else []
         trace = []
-        results = hal._cascade_search(
-            MockClient(), "/media/films/Test/Test.2024.mkv", "ita",
-            file_hash="deadbeef", file_size=1000, trace=trace,
-        )
+        with patch.object(hal, "find_imdb_id", return_value="tt1234567"):
+            results = hal._cascade_search(
+                MockClient(), "/media/films/Test/Test.2024.mkv", "ita",
+                file_hash="deadbeef", file_size=1000, trace=trace,
+            )
         # Should have entries for hash, imdb, and at least one name search
         methods = [t["method"] for t in trace]
         self.assertIn("hash", methods)
@@ -1712,8 +1727,8 @@ class TestSearchTrace(unittest.TestCase):
         from unittest.mock import patch
         client = hal.SubdlClient()
         trace = []
-        # find_imdb_id returns None so only the name cascade fires
-        with patch.object(hal, "find_imdb_id", return_value=None), \
+        # IMDb id found but no imdb result: the name cascade fires
+        with patch.object(hal, "find_imdb_id", return_value="tt1234567"), \
              patch.object(hal, "get_search_queries", return_value=["father mother"]), \
              patch.object(client, "search", return_value=[]):
             result = client.search_and_download(
@@ -1724,9 +1739,15 @@ class TestSearchTrace(unittest.TestCase):
         self.assertIsNone(result)
         self.assertTrue(any(t.get("method") == "nome" and t.get("query") == "father mother"
                             for t in trace))
-        # Also has the imdb "non risolto" entry
-        self.assertTrue(any(t.get("method") == "imdb" and "non risolto" in t.get("query", "")
-                            for t in trace))
+
+    def test_subdl_unidentified_film_no_name_search(self):
+        client = hal.SubdlClient()
+        trace = []
+        with patch.object(hal, "find_imdb_id", return_value=None), \
+             patch.object(client, "search", side_effect=AssertionError("no search")):
+            self.assertIsNone(client.search_and_download("/media/films/X/X.mkv", language="it", trace=trace))
+        self.assertTrue(any(t.get("method") == "imdb" and "non risolto" in t.get("query", "") for t in trace))
+        self.assertNotIn("nome", [t["method"] for t in trace])
 
 
 # =============================================================================
@@ -10243,3 +10264,131 @@ class TestCopioneFromLink(unittest.TestCase):
     def test_name_from_link(self):
         self.assertEqual(hal._script_name_from_url("https://e.com/x/My%20Script.pdf?dl=1"), "My Script.pdf")
         self.assertEqual(hal._script_name_from_url("https://e.com/"), "copione.pdf")
+
+
+
+# --- wrong-film subtitles and Valerio's own films ------------------------------------------
+
+def _srt_ending_at(seconds):
+    h, rem = divmod(int(seconds), 3600)
+    m, sec = divmod(rem, 60)
+    return f"1\n00:00:05,000 --> 00:00:07,000\nSettle down, everybody\n\n2\n{h:02d}:{m:02d}:{sec:02d},000 --> {h:02d}:{m:02d}:{sec + 1 if sec < 59 else sec:02d},500\nEnd\n"
+
+
+class TestSubtitleMismatch(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def srt(self, end):
+        p = os.path.join(self.tmp, "x.srt")
+        with open(p, "w") as f:
+            f.write(_srt_ending_at(end))
+        return p
+
+    def test_last_end(self):
+        self.assertAlmostEqual(hal.srt_last_end_seconds(self.srt(5589)), 5590.5)
+        self.assertIsNone(hal.srt_last_end_seconds(os.path.join(self.tmp, "missing.srt")))
+
+    def test_feature_sub_on_a_short_is_refused(self):
+        # The Non fa ridere case: a 93-minute film's sub on a 12-minute short.
+        why = hal.subtitle_mismatch(self.srt(93 * 60 + 9), "v.mp4", "1.000", "0", duration=12 * 60)
+        self.assertIn("1h33m", why)
+        self.assertIn("12m", why)
+
+    def test_fitting_sub_passes(self):
+        self.assertIsNone(hal.subtitle_mismatch(self.srt(100 * 60), "v.mp4", "1.000", "-2.5", duration=104 * 60))
+        # credits beyond the end within 10% are fine
+        self.assertIsNone(hal.subtitle_mismatch(self.srt(109 * 60), "v.mp4", "1.0", "0", duration=100 * 60))
+        # PAL speed-up with a small shift is a normal sync
+        self.assertIsNone(hal.subtitle_mismatch(self.srt(90 * 60), "v.mp4", "1.042", "-3", duration=95 * 60))
+
+    def test_big_framerate_change_and_big_shift_refused(self):
+        self.assertIn("framerate", hal.subtitle_mismatch(self.srt(60), "v.mp4", "1.042", "-41", duration=12 * 60,
+                                                         score=988))
+        # Blade Runner 2049: real PAL sync, big shift, very high score
+        self.assertIsNone(hal.subtitle_mismatch(self.srt(9000), "v.mp4", "1.043", "51.8", duration=9800, score=218587))
+
+    def test_unknown_duration_does_not_refuse(self):
+        self.assertIsNone(hal.subtitle_mismatch(self.srt(9000), "v.mp4", "1.0", "0", duration=0))
+
+    def test_sync_rejects_wrong_film_even_with_high_score(self):
+        video = os.path.join(self.tmp, "Short.mp4")
+        sub = os.path.join(self.tmp, "Short.it.srt")
+        with open(sub, "w") as f:
+            f.write("orig")
+
+        def fake_system(cmd):
+            out = cmd.split('-o "')[1].split('"')[0]
+            logf = cmd.split('> "')[1].split('"')[0]
+            with open(out, "w") as f:
+                f.write(_srt_ending_at(93 * 60))
+            with open(logf, "w") as f:
+                f.write("score: 988.0\noffset seconds: -41\nframerate scale factor: 1.000\n")
+            return 0
+        with patch("os.system", side_effect=fake_system), \
+             patch.object(hal, "probe_media", return_value={"has_video": True, "duration": 720.0}):
+            r = hal.validate_sync(video, b"1\n00:00:01,000 --> 00:00:02,000\nx\n", sub)
+        self.assertFalse(r["ok"])
+        self.assertIn("mismatch", r)
+        self.assertFalse(os.path.exists(sub))
+
+
+class TestProtectedFolders(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.orig = (hal.FILMS_PATH, hal.SERIES_PATH)
+        hal.FILMS_PATH = os.path.join(self.tmp, "films")
+        hal.SERIES_PATH = os.path.join(self.tmp, "series")
+        os.makedirs(hal.SERIES_PATH)
+        for folder in ("Non fa ridere (2026)", "Caramella (2025) [tmdbid=1759979]", "Altro (2020)", "Mio (2027)"):
+            os.makedirs(os.path.join(hal.FILMS_PATH, folder))
+        open(os.path.join(hal.FILMS_PATH, "Mio (2027)", ".hal-ignore"), "w").close()
+
+    def tearDown(self):
+        hal.FILMS_PATH, hal.SERIES_PATH = self.orig
+        shutil.rmtree(self.tmp)
+
+    def path(self, folder, name="v.mp4"):
+        return os.path.join(hal.FILMS_PATH, folder, name)
+
+    def test_shorts_and_marker_are_protected(self):
+        self.assertTrue(hal.is_protected(self.path("Non fa ridere (2026)", "Non fa ridere (2026).mp4")))
+        self.assertTrue(hal.is_protected(self.path("Caramella (2025) [tmdbid=1759979]", "Caramella (2025) - Sub ENG.mov")))
+        self.assertTrue(hal.is_protected(self.path("Mio (2027)")))
+        self.assertFalse(hal.is_protected(self.path("Altro (2020)")))
+        self.assertTrue(hal.is_excluded(self.path("Mio (2027)"), set()))
+
+    def test_scanner_never_asks_about_them(self):
+        for folder in ("Non fa ridere (2026)", "Caramella (2025) [tmdbid=1759979]", "Altro (2020)"):
+            open(self.path(folder, "film.mp4"), "w").close()
+        state = {"asked": {}, "downloaded": {}, "seen": []}
+        with patch.object(hal, "has_italian_audio", return_value=False), \
+             patch.object(hal, "is_italian_original", return_value=False), \
+             patch.object(hal, "awaiting_media_server_subs", return_value=False), \
+             patch.object(hal, "save_state"), patch.object(hal, "tg_send") as send:
+            missing = hal.scan_missing(state, set())
+        self.assertEqual([os.path.basename(os.path.dirname(p)) for p in missing], ["Altro (2020)"])
+        self.assertFalse(any("Non fa ridere" in str(c) or "Caramella" in str(c) for c in send.call_args_list))
+
+    def test_no_download_sync_or_translation(self):
+        video = self.path("Non fa ridere (2026)", "Non fa ridere (2026).mp4")
+        with patch("os.system", side_effect=AssertionError("no ffsubsync")):
+            self.assertFalse(hal.sync_subtitle(video, video[:-4] + ".it.srt"))
+        with patch.object(hal, "find_existing_srt", side_effect=AssertionError("no search")):
+            self.assertEqual(hal.do_download(video, {"asked": {}, "downloaded": {}}), (False, None))
+        self.assertFalse(hal._translate_and_save_inner(b"x", video, {}))
+
+    def test_sync_all_and_cleanup_skip_valerio_subs(self):
+        srt = self.path("Non fa ridere (2026)", "Non fa ridere (2026).it.srt")
+        open(self.path("Non fa ridere (2026)", "Non fa ridere (2026).mp4"), "w").close()
+        with open(srt, "w") as f:
+            f.write("1\n00:00:01,000 --> 00:00:02,000\nosdb.link vip\n")
+        with patch.object(hal, "sync_subtitle", side_effect=AssertionError("no sync")), \
+             patch.object(hal, "tg_send"), patch.object(hal, "tg_edit_message"), \
+             patch.object(hal, "is_placeholder_sub", return_value=True), patch.object(hal, "save_state"):
+            hal.do_sync("all", {"asked": {}, "downloaded": {}})
+            hal.do_cleanup({"asked": {}, "downloaded": {}})
+        self.assertTrue(os.path.exists(srt))

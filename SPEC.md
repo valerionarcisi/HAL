@@ -114,6 +114,9 @@ Uses `ffsubsync` to align subtitle timecodes to the video's audio track via Voic
 - **Local `.en.srt` already present**: Skip sync (timecodes already match the video), translate directly.
 - **Downloaded ITA subs**: Sync `.it.srt` directly to audio (no English intermediate).
 - **Score validation**: ffsubsync returns a confidence score. Syncs with score < min_score are logged as warnings.
+- **Wrong-film gate** (`subtitle_mismatch`, every sync): after the sync the last cue must end within the video length (ffprobe) +10% +5 s; a framerate change > 1% together with a shift > 30 s is refused when the score is below 2×`SYNC_MIN_SCORE` (a real PAL sync scores far higher). A refused sync returns `{"ok": False, "mismatch": reason}`: downloads are discarded like a low score; a translated sub that doesn't fit is deleted (with its .en.srt) and Valerio is told. Case that prompted it: a 93-minute film's sub synced with score 988 on a 12-minute short.
+- **No name search without identification**: Subdl and OpenSubtitles search by name only when the film has an IMDb id (nfo or TMDb). Unidentified videos get the hash search only.
+- **Protected folders** (`is_protected`): `PROTECTED_FOLDERS` (Valerio's shorts *Non fa ridere (2026)* and *Caramella (2025) [tmdbid=1759979]*) or any film/series folder holding a `.hal-ignore` file. The scanner never asks about them (they count as excluded) and `do_download`, `sync_subtitle`, translation, `/sincronizza` and `/pulisci` never touch their subtitles.
 - The `/sync` command re-syncs existing `.it.srt` files on demand.
 
 ### Two-Phase Download (Free + Paid)
