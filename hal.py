@@ -6437,7 +6437,11 @@ _RESOLVER_REASONS = {
     "private": "il file non è pubblico (serve «Chiunque abbia il link») o è protetto da password.",
     "quota": "il servizio ha bloccato per oggi i download di questo file, perché l'hanno scaricato in troppi. "
              "Di solito si sblocca entro 24 ore: rincollami il link domani.",
-    "expired": "il trasferimento è scaduto.",
+    "expired": "il trasferimento è scaduto: chi l'ha caricato deve rimandarlo (o mandarti un link nuovo).",
+    "blocked": "il trasferimento è stato bloccato dal servizio (segnalazione di abuso o copyright).",
+    "busy": "il servizio adesso è sovraccarico. Riprova tra qualche minuto.",
+    "transfer_quota": "MEGA ha esaurito la quota gratuita di download per questa connessione. "
+                      "Di solito si libera in qualche ora: rincollami il link più tardi.",
     "refused": "il servizio non mi dà il file.",
     "no_video": "non ci trovo file video (o la cartella non è pubblica).",
     "dropbox_folder": "è una cartella Dropbox: Dropbox me la darebbe come archivio zip, che per sicurezza non apro. "
@@ -6637,7 +6641,7 @@ def review_file(fc, free_bytes=None):
         problems.append(("file_name", text, "reject"))
 
     ct = (fc.get("content_type") or "").split(";")[0].strip().lower()
-    if not is_youtube and fc.get("method") != "mega":
+    if not is_youtube and fc.get("method") not in ("mega", "transferit"):
         if ct.startswith("text/html") or ct.startswith("application/xhtml"):
             problems.append(("content_type", "il link risponde con una pagina web, non con un file.", "reject"))
         elif ct.startswith(_LINK_EXEC_CONTENT_TYPES):
@@ -7585,6 +7589,219 @@ def resolve_wetransfer(url, fetch=None):
             for i in data.get("items") or [] if i.get("id")]
 
 
+# --- transfer.it (MEGA's transfer service) ---------------------------------------
+# The link carries only a 12-character handle. The MEGA API lists the files
+# (`f`) with their AES keys in the clear and gives one download URL per file
+# (`g`); the bytes are MEGA's AES-128-CTR, decrypted while streaming by the
+# openssl binary (no third-party Python library). A password-protected transfer
+# needs a PBKDF2 token derived from the handle, sent as `pw=` on every call.
+
+TRANSFERIT_API = "https://bt7.api.mega.co.nz/cs"
+_TRANSFERIT_XH_RE = re.compile(r"/t/([A-Za-z0-9_-]{12})(?:[/?#]|$)")
+_TRANSFERIT_ERRORS = {-2: "not_found", -9: "not_found", -8: "expired", -11: "private", -16: "blocked",
+                      -17: "transfer_quota", -4: "transfer_quota", -18: "busy", -3: "busy", -6: "busy"}
+_transferit_pw = {}  # xh -> PBKDF2 token Valerio unlocked; memory only, never logged or saved
+
+
+class TransferItPassword(Exception):
+    """The transfer needs a password Valerio has not given yet (or gave wrong)."""
+
+    def __init__(self, xh, wrong=False):
+        super().__init__("password required")
+        self.xh = xh
+        self.wrong = wrong
+
+
+def _b64url_decode(text):
+    text = (text or "").replace("-", "+").replace("_", "/")
+    return base64.b64decode(text + "=" * (-len(text) % 4))
+
+
+def _a32(raw):
+    raw = raw + b"\0" * (-len(raw) % 4)
+    return list(struct.unpack(f">{len(raw) // 4}I", raw))
+
+
+def _a32_bytes(words):
+    return struct.pack(f">{len(words)}I", *words)
+
+
+def transferit_xh(url):
+    m = _TRANSFERIT_XH_RE.search(urllib.parse.urlparse(url).path + "/")
+    return m.group(1) if m else None
+
+
+def transferit_password_token(xh, password):
+    """What transfer.it sends instead of the password: PBKDF2-SHA256 salted
+    with the handle's last 6 bytes, three times."""
+    salt = _b64url_decode(xh)[-6:] * 3
+    raw = hashlib.pbkdf2_hmac("sha256", password.strip().encode("utf-8"), salt, 100_000, 32)
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _transferit_api(payload, xh=None, fetch=None):
+    """One MEGA API command for a transfer; errors become ResolverError (or
+    TransferItPassword on -14)."""
+    fetch = fetch or _fetch_json
+    query = {"id": str(int(time.time() * 1000) % 10 ** 9)}
+    if xh:
+        query["x"] = xh
+        if _transferit_pw.get(xh):
+            query["pw"] = _transferit_pw[xh]
+    try:
+        res = fetch(f"{TRANSFERIT_API}?{urllib.parse.urlencode(query)}", data=[payload], method="POST")
+    except urllib.error.HTTPError as e:
+        raise ResolverError("busy" if e.code in (500, 503) else "refused", "transfer.it")
+    first = res[0] if isinstance(res, list) and res else res
+    if isinstance(first, int) and first < 0:
+        if first == -14:
+            raise TransferItPassword(xh, wrong=bool(xh and _transferit_pw.get(xh)))
+        raise ResolverError(_TRANSFERIT_ERRORS.get(first, "refused"), "transfer.it")
+    return first
+
+
+def _mega_aes_key(key_words):
+    """MEGA node key -> 16-byte AES key (8-word file keys are XOR-folded)."""
+    k = list(key_words) + [0] * (8 - len(key_words)) if len(key_words) < 8 else list(key_words)
+    if len(key_words) == 4:
+        return _a32_bytes(key_words)
+    return _a32_bytes([k[0] ^ k[4], k[1] ^ k[5], k[2] ^ k[6], k[3] ^ k[7]])
+
+
+def _openssl(args, data, runner=None, timeout=30):
+    runner = runner or subprocess.run
+    proc = runner(["openssl", "enc", "-d", *args], input=data, capture_output=True, timeout=timeout)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def decrypt_mega_attrs(attrs_b64, key_words, runner=None):
+    """{'n': name, ...} from a node's encrypted attributes, or None."""
+    try:
+        data = _b64url_decode(attrs_b64)
+    except ValueError:
+        return None
+    if not data or len(data) % 16:
+        return None
+    plain = _openssl(["-aes-128-cbc", "-nopad", "-K", _mega_aes_key(key_words).hex(), "-iv", "0" * 32],
+                     data, runner=runner)
+    if not plain or not plain.startswith(b"MEGA{"):
+        return None
+    try:
+        attrs = json.loads(plain[4:].rstrip(b"\0").decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    return attrs if isinstance(attrs, dict) else None
+
+
+def _transferit_node_key(raw):
+    # Transfer keys come in the clear; tolerate the "owner:key" form of MEGA folders.
+    return _a32(_b64url_decode(str(raw or "").split(":")[-1]))
+
+
+def resolve_transferit(url, fetch=None, decrypt=None):
+    xh = transferit_xh(url)
+    if not xh:
+        raise ResolverError("not_found", "transfer.it")
+    decrypt = decrypt or decrypt_mega_attrs
+    info = _transferit_api({"a": "xi", "xh": xh}, fetch=fetch)  # without x=: works before the password
+    if isinstance(info, dict) and info.get("pw") and not _transferit_pw.get(xh):
+        raise TransferItPassword(xh)
+    listing = _transferit_api({"a": "f", "c": 1, "r": 1}, xh=xh, fetch=fetch)
+    nodes = (listing or {}).get("f") if isinstance(listing, dict) else None
+    out, subs = [], []
+    for node in nodes or []:
+        if not isinstance(node, dict) or node.get("t") != 0:
+            continue
+        try:
+            key = _transferit_node_key(node.get("k"))
+        except (ValueError, struct.error):
+            continue
+        if len(key) != 8:
+            continue
+        attrs = decrypt(node.get("a"), key) or {}
+        name = attrs.get("n")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        fc = _file("transfer.it", name=name, size=node.get("s") if isinstance(node.get("s"), int) else None,
+                   method="transferit", ref=url, transferit={"xh": xh, "h": node.get("h"), "k": key})
+        (subs if file_name_kind(fc["name"]) == "subtitle" else out).append(fc)
+    log.info(f"  link: transfer.it files={len(out)} subtitles={len(subs)} protected={bool(_transferit_pw.get(xh))}")
+    if not out:
+        raise ResolverError("no_video", "transfer.it")
+    for fc in out:
+        fc["subtitles"] = subs
+    return out
+
+
+def transferit_download_url(fc, fetch=None):
+    info = fc["transferit"]
+    res = _transferit_api({"a": "g", "n": info["h"], "g": 1, "ssl": 1}, xh=info["xh"], fetch=fetch)
+    url = res.get("g") if isinstance(res, dict) else None
+    if isinstance(url, list):
+        url = url[0] if url else None
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise ResolverError("refused", "transfer.it")
+    return url
+
+
+def download_transferit(fc, dest_path, max_bytes, progress_cb=None, opener=None, popen=None, fetch=None,
+                        chunk_size=1024 * 1024):
+    """Stream the encrypted file through `openssl` (AES-128-CTR) into
+    quarantine. Never more than `max_bytes`; HTTP 509 means the free MEGA
+    bandwidth quota is used up."""
+    opener = opener or safe_urlopen
+    popen = popen or subprocess.Popen
+    key = fc["transferit"]["k"]
+    iv = _a32_bytes(key[4:6]) + b"\0" * 8
+    url = transferit_download_url(fc, fetch=fetch)
+    try:
+        with opener(_link_request(url), timeout=60) as resp:
+            ct = (resp.headers.get("Content-Type") or "").lower()
+            if ct.startswith(("text/html", "application/xhtml")):
+                raise LinkCheckError("content_type", "invece del file è arrivata una pagina web.")
+            total_raw = resp.headers.get("Content-Length")
+            total = int(total_raw) if total_raw and str(total_raw).isdigit() else fc.get("size")
+            if total and total > max_bytes:
+                raise LinkCheckError("size", f"il server annuncia {_human_size(total)}, più del previsto.")
+            with open(dest_path, "wb") as out:
+                proc = popen(["openssl", "enc", "-d", "-aes-128-ctr", "-K", _mega_aes_key(key).hex(),
+                              "-iv", iv.hex()], stdin=subprocess.PIPE, stdout=out, stderr=subprocess.DEVNULL)
+                downloaded = 0
+                try:
+                    while True:
+                        chunk = resp.read(chunk_size)
+                        if not chunk:
+                            break
+                        downloaded += len(chunk)
+                        if downloaded > max_bytes:
+                            raise LinkCheckError("size", "il file sta arrivando più grande del dichiarato: ho interrotto.")
+                        proc.stdin.write(chunk)
+                        if progress_cb:
+                            try:
+                                progress_cb(downloaded, total)
+                            except Exception:
+                                pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                    rc = proc.wait()
+            if rc != 0:
+                raise CercaDownloadError("decryption failed")
+            if fc.get("size") and downloaded != fc["size"]:
+                raise CercaDownloadError(f"incomplete download ({downloaded} of {fc['size']} bytes)")
+        return dest_path
+    except urllib.error.HTTPError as e:
+        _remove_quietly(dest_path)
+        if e.code in (509, 429):
+            raise ResolverError("transfer_quota", "transfer.it")
+        raise CercaDownloadError(f"download failed: HTTP {e.code}") from e
+    except BaseException:
+        _remove_quietly(dest_path)
+        raise
+
+
 def resolve_archive_org(url):
     identifier = urllib.parse.unquote(urllib.parse.urlparse(url).path).split("/")[2]
     item = _archive_item(identifier)
@@ -7616,6 +7833,7 @@ LINK_RESOLVERS = [
     ("pixeldrain", lambda h, u: h in ("pixeldrain.com", "pixeldrain.net"), resolve_pixeldrain),
     ("gofile", lambda h, u: h == "gofile.io", resolve_gofile),
     ("WeTransfer", lambda h, u: h.endswith("wetransfer.com"), resolve_wetransfer),
+    ("transfer.it", lambda h, u: h == "transfer.it" and bool(transferit_xh(u)), resolve_transferit),
     ("archive.org", lambda h, u: h == "archive.org" and urllib.parse.urlparse(u).path.startswith("/details/"),
      resolve_archive_org),
     ("direct", lambda h, u: _is_direct_file_path(u), resolve_direct),
@@ -7955,6 +8173,8 @@ def do_link(text, progress_msg_id=None):
         if resolver:
             return _offer_files(resolver(url), "", user_hints, msg_id, origin_url=url)
         return _link_route_unknown(url, user_hints, msg_id)
+    except TransferItPassword as e:
+        _ask_transferit_password(e, text, msg_id)
     except UnsafeLinkError as e:
         log.warning(f"  link: blocked unsafe link reason={e.reason}")
         _edit_or_send(msg_id, "🛑 Ho bloccato il link: punta a un indirizzo interno o non pubblico "
@@ -8028,6 +8248,8 @@ def _link_route_x_post(url, user_hints, msg_id):
             if probe["kind"] == "direct":
                 files.append(_file(host, name=probe.get("filename"), url=probe["final_url"],
                                    size=probe.get("size"), content_type=probe.get("content_type")))
+        except TransferItPassword:
+            raise
         except ResolverError as e:
             refusals.append(e)
         except Exception as e:
@@ -8045,6 +8267,321 @@ def _link_route_x_post(url, user_hints, msg_id):
     # Expanded targets may be IMDb/TMDb links that name the film exactly.
     page = _text_page(f"{post_text} {' '.join(targets)}".strip())
     return _link_route_page(url, page, user_hints, msg_id)
+
+
+_TRANSFERIT_PW_TTL = 15 * 60
+
+
+def _ask_transferit_password(err, text, msg_id):
+    rs = load_requests()
+    rs["pending_transferit_pw"] = {"xh": err.xh, "text": text, "msg_id": msg_id, "ts": time.time()}
+    save_requests(rs)
+    log.info(f"  link: transfer.it password requested wrong={err.wrong}")
+    _edit_or_send(msg_id, ("❌ La password non è giusta.\n" if err.wrong else "")
+                  + "🔑 Questo trasferimento transfer.it è protetto da password.\n"
+                    "Scrivimela qui in chat: cancello subito il tuo messaggio e non la salvo da nessuna parte.\n"
+                    "Per lasciar perdere scrivi «annulla».")
+
+
+def handle_transferit_password(text, message_id):
+    """Main thread: the next chat message after a password request. True when handled."""
+    rs = load_requests()
+    pending = rs.get("pending_transferit_pw")
+    if not pending:
+        return False
+    if time.time() - pending.get("ts", 0) > _TRANSFERIT_PW_TTL or extract_link(text)[0]:
+        rs.pop("pending_transferit_pw", None)
+        save_requests(rs)
+        return False
+    rs.pop("pending_transferit_pw", None)
+    save_requests(rs)
+    if message_id:
+        tg_delete_message(message_id)
+    msg_id = pending.get("msg_id")
+    if text.strip().lower() in ("annulla", "/annulla", "no"):
+        _edit_or_send(msg_id, "❌ Ok, lascio perdere questo trasferimento.")
+        return True
+    token = transferit_password_token(pending["xh"], text)
+    _edit_or_send(msg_id, "🔑 Ho cancellato il tuo messaggio. Controllo la password…")
+    download_queue.put({"type": "transferit_pw", "xh": pending["xh"], "token": token,
+                        "text": pending["text"], "msg_id": msg_id})
+    return True
+
+
+def do_transferit_password(xh, token, text, msg_id=None):
+    """Queue worker: check the password with transfer.it, then read the link again."""
+    try:
+        ok = _transferit_api({"a": "xv", "xh": xh, "pw": token})
+    except ResolverError as e:
+        return _edit_or_send(msg_id, _resolver_text(e))
+    except TransferItPassword:
+        ok = None
+    if ok != 1:
+        return _ask_transferit_password(TransferItPassword(xh, wrong=True), text, msg_id)
+    _transferit_pw[xh] = token
+    log.info("  link: transfer.it password accepted")
+    do_link(text, progress_msg_id=msg_id)
+
+
+# --- links with several films ------------------------------------------------------
+
+_LINK_BATCH_PAGE = 6
+_LINK_BATCH_MAX = 60
+
+
+def _norm_name(text):
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _subtitles_for_video(video_name, subs, film_title=None):
+    """Subtitles that belong to this video: same name stem, or the film's title in their name."""
+    stem = _norm_name(os.path.splitext(video_name or "")[0])
+    title = _norm_name(film_title)
+    out = []
+    for sub in subs or []:
+        sub_stem = _norm_name(os.path.splitext(sub.get("name") or "")[0])
+        if not sub_stem:
+            continue
+        if (stem and (sub_stem.startswith(stem) or (len(sub_stem) >= 6 and stem.startswith(sub_stem)))) \
+                or (len(title) >= 4 and title in sub_stem):
+            out.append(sub)
+    return out
+
+
+def _film_in_library(film, radarr_movies=None):
+    if radarr_movies is not None:
+        movie = next((m for m in radarr_movies if m.get("tmdbId") == film["tmdb_id"]), None)
+        if movie is not None and movie.get("hasFile"):
+            return True
+    folder = os.path.join(CERCA_DOWNLOAD_DIR, _safe_film_dirname(film["title"], film.get("year")))
+    try:
+        return any(file_name_kind(n) == "video" for n in os.listdir(folder))
+    except OSError:
+        return False
+
+
+def _radarr_movies_or_none():
+    if not RADARR_URL or not RADARR_API_KEY:
+        return None
+    try:
+        return RadarrClient()._request("GET", "/movie") or []
+    except Exception as e:
+        log.info(f"  link: Radarr list unavailable ({type(e).__name__})")
+        return None
+
+
+def identify_films_in_files(videos):
+    """([{film, file}], [unrecognised files]): one entry per film recognised
+    with confidence from the file name (the largest file wins when a film
+    comes in several files)."""
+    films, unknown = {}, []
+    for fc in videos:
+        hints, is_series = identify_film_in_filename(fc.get("name"))
+        candidates, confident = ([], False)
+        if hints and not is_series:
+            candidates, confident = match_films_on_tmdb(hints[:1])
+            if not confident and len(hints) > 1:
+                candidates, confident = match_films_on_tmdb(hints[1:2])
+        if not confident or not candidates:
+            unknown.append(fc)
+            continue
+        film = candidates[0]
+        current = films.get(film["tmdb_id"])
+        if current is None or (fc.get("size") or 0) > (current["file"].get("size") or 0):
+            films[film["tmdb_id"]] = {"film": film, "file": fc}
+    return list(films.values()), unknown
+
+
+def _offer_film_batch(items, unknown, origin_url, msg_id, intro):
+    radarr_movies = _radarr_movies_or_none()
+    for it in items:
+        fc = it["file"]
+        if fc.get("size") is None and fc.get("method") == "http":
+            try:
+                fill_file_details(fc)
+            except Exception as e:
+                log.info(f"  link: size unknown for a batch file ({type(e).__name__})")
+        it["in_library"] = _film_in_library(it["film"], radarr_movies)
+        fc["subtitles"] = _subtitles_for_video(fc.get("name"), fc.get("subtitles"), it["film"]["title"])
+    items = items[:_LINK_BATCH_MAX]
+    key = _link_hash("batch:" + origin_url)
+    entry = {"batch": items, "selected": [], "page": 0, "origin_url": origin_url, "intro": intro,
+             "unknown": [{"name": u.get("name"), "size": u.get("size")} for u in unknown][:20],
+             "ts": datetime.now().isoformat()}
+    rs = load_requests()
+    rs.setdefault("pending_links", {})[key] = entry
+    save_requests(rs)
+    log.info(f"  link: batch films={len(items)} in_library={sum(1 for i in items if i['in_library'])} "
+             f"unknown={len(unknown)}")
+    text, markup = _render_film_batch(key, entry)
+    _edit_or_send(msg_id, text, reply_markup=markup)
+
+
+def _batch_size(it):
+    return it["file"].get("size")
+
+
+def _render_film_batch(key, entry, note=""):
+    items = entry["batch"]
+    selected = set(entry.get("selected") or [])
+    pages = max(1, -(-len(items) // _LINK_BATCH_PAGE))
+    page = min(max(0, entry.get("page", 0)), pages - 1)
+    new = [i for i, it in enumerate(items) if not it.get("in_library")]
+    new_total = sum(_batch_size(items[i]) or 0 for i in new)
+    lines = [f"🎬 {entry.get('intro') or '📁 Nel link'} ci sono <b>{len(items)} film</b>"
+             + (f" ({_human_size(new_total)} da scaricare)" if new_total else "") + ":"]
+    for i, it in enumerate(items):
+        size = _batch_size(it)
+        mark = "✅ " if i in selected else ""
+        line = f"{i + 1}. {mark}<b>{html.escape(_film_label(it['film']))}</b>"
+        line += f" · {_human_size(size)}" if size else " · dimensione sconosciuta"
+        if it.get("in_library"):
+            line += " — 📚 già in libreria"
+        if it["file"].get("subtitles"):
+            line += " · 💬 sottotitoli"
+        lines.append(line)
+    if entry.get("unknown"):
+        names = ", ".join(f"<code>{html.escape(u.get('name') or '?')}</code>" for u in entry["unknown"][:5])
+        more = len(entry["unknown"]) - 5
+        lines.append(f"❓ Non riconosco {names}{f' e altri {more}' if more > 0 else ''}: non li propongo.")
+    lines.append("\nTocca i film che vuoi, poi «Scarica». Li scarico uno alla volta, in quarantena e con i controlli.")
+    if note:
+        lines.append(note)
+    rows = []
+    for i in range(page * _LINK_BATCH_PAGE, min(len(items), (page + 1) * _LINK_BATCH_PAGE)):
+        it = items[i]
+        size = _batch_size(it)
+        icon = "📚" if it.get("in_library") else ("✅" if i in selected else "⬜")
+        label = f"{icon} {_film_label(it['film'])}" + (f" · {_human_size(size)}" if size else "")
+        rows.append([{"text": label[:60], "callback_data": f"link_bsel:{key}:{i}"}])
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append({"text": "◀️", "callback_data": f"link_bpage:{key}:{page - 1}"})
+        nav.append({"text": f"{page + 1}/{pages}", "callback_data": f"link_bpage:{key}:{page}"})
+        if page < pages - 1:
+            nav.append({"text": "▶️", "callback_data": f"link_bpage:{key}:{page + 1}"})
+        rows.append(nav)
+    chosen = [i for i in selected if not items[i].get("in_library")]
+    if chosen:
+        total = sum(_batch_size(items[i]) or 0 for i in chosen)
+        rows.append([{"text": f"⬇️ Scarica {len(chosen)} scelt{'o' if len(chosen) == 1 else 'i'}"
+                              + (f" ({_human_size(total)})" if total else ""),
+                      "callback_data": f"link_bgo:{key}:0"}])
+    if new:
+        rows.append([{"text": f"⬇️ Tutti quelli nuovi ({len(new)})", "callback_data": f"link_bgo:{key}:1"}])
+    rows.append([{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def handle_film_batch_callback(action, key, number, cb_id, msg_id):
+    """link_bsel (toggle a film), link_bpage (page), link_bgo (0 chosen / 1 all new)."""
+    rs = load_requests()
+    entry = rs.get("pending_links", {}).get(key)
+    if not entry or "batch" not in entry:
+        tg_answer_callback(cb_id, "⚠️ Richiesta scaduta")
+        return
+    if action == "link_bgo":
+        tg_answer_callback(cb_id, "⬇️ In coda")
+        if msg_id:
+            tg_edit_message(msg_id, "⬇️ Ok, controllo lo spazio e comincio…")
+        download_queue.put({"type": "link_batch", "key": key, "all": number == 1, "msg_id": msg_id})
+        return
+    if action == "link_bsel":
+        if not 0 <= number < len(entry["batch"]):
+            tg_answer_callback(cb_id, "⚠️ Errore")
+            return
+        if entry["batch"][number].get("in_library"):
+            tg_answer_callback(cb_id, "📚 È già in libreria")
+            return
+        selected = set(entry.get("selected") or [])
+        selected ^= {number}
+        entry["selected"] = sorted(selected)
+        tg_answer_callback(cb_id, "✅ Scelto" if number in selected else "Tolto")
+    else:
+        entry["page"] = number
+        tg_answer_callback(cb_id)
+    save_requests(rs)
+    if msg_id:
+        text, markup = _render_film_batch(key, entry)
+        tg_edit_message(msg_id, text, reply_markup=markup)
+
+
+def _batch_needed_bytes(items):
+    need = 0
+    for it in items:
+        size = it["file"].get("size") or 0
+        need += size * (1 if (it["file"].get("name") or "").lower().endswith(".mkv") else 2)
+    return need + LINK_DISK_MARGIN_BYTES
+
+
+_BATCH_STOP_CODES = ("transfer_quota", "quota", "busy", "expired", "blocked")
+
+
+def do_link_batch(key, take_all, msg_id=None):
+    """Queue worker: the films Valerio picked, one at a time, each in its own folder."""
+    rs = load_requests()
+    entry = rs.get("pending_links", {}).get(key)
+    if not entry or "batch" not in entry:
+        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
+    items = entry["batch"]
+    wanted = [i for i in (range(len(items)) if take_all else sorted(entry.get("selected") or []))
+              if 0 <= i < len(items) and not items[i].get("in_library")]
+    if not wanted:
+        text, markup = _render_film_batch(key, entry, note="⚠️ Non hai scelto nessun film nuovo.")
+        return _edit_or_send(msg_id, text, reply_markup=markup)
+    chosen = [items[i] for i in wanted]
+    need, free = _batch_needed_bytes(chosen), _free_bytes(CERCA_DOWNLOAD_DIR)
+    if free is not None and free < need:
+        log.info(f"  link: batch refused for disk space free={free} need={need}")
+        text, markup = _render_film_batch(
+            key, entry, note=f"⚠️ Sul NAS ci sono {_human_size(free)} liberi e per questi film ne servono "
+                             f"{_human_size(need)} (conversione compresa). Scegline meno o fai spazio.")
+        return _edit_or_send(msg_id, text, reply_markup=markup)
+    _drop_pending_link(key)
+    log.info(f"  link: batch start films={len(chosen)} need={need}")
+    results, stop = [], None
+    for n, it in enumerate(chosen, 1):
+        film, fc = it["film"], it["file"]
+        label = html.escape(_film_label(film))
+        if stop:
+            results.append(f"⏸ {label}: non provato ({stop})")
+            continue
+        prefix = f"🎞 Film {n} di {len(chosen)}"
+        try:
+            fill_file_details(fc)
+            verdict, problems = review_file(fc)
+            if verdict == "reject":
+                results.append(f"❌ {label}: " + "; ".join(p[1] for p in problems if p[2] == "reject"))
+                continue
+            outcome = _download_film_to_library(fc, film, msg_id, f"{prefix}: <b>{label}</b>")
+            if outcome[0] == "in_library":
+                results.append(f"📚 {label}: era già in libreria")
+            elif outcome[0] == "short":
+                _clean_quarantine(outcome[2])
+                results.append(f"⚠️ {label}: il video dura solo {_format_duration(outcome[3])}, non l'ho messo in libreria")
+            else:
+                subs = f" (+ sottotitoli {', '.join(outcome[2])})" if outcome[2] else ""
+                results.append(f"✅ {label}{subs}")
+        except ResolverError as e:
+            log.warning(f"  link: batch item refused service={e.service} code={e.code}")
+            results.append(f"❌ {label}: {_RESOLVER_REASONS.get(e.code, _RESOLVER_REASONS['refused'])}")
+            if e.code in _BATCH_STOP_CODES:
+                stop = "stesso problema, rincollami il link più tardi"
+        except LinkCheckError as e:
+            log.warning(f"  link: batch item check failed check={e.check}")
+            results.append(f"🛑 {label}: controllo {e.check} fallito, {e.text} Ho cancellato il file.")
+        except UnsafeLinkError as e:
+            log.warning(f"  link: batch item blocked reason={e.reason}")
+            results.append(f"🛑 {label}: il link porta a un indirizzo interno.")
+        except Exception as e:
+            log.warning(f"  link: batch item failed: {type(e).__name__}")
+            results.append(f"❌ {label}: download non riuscito ({html.escape(type(e).__name__)}).")
+    ok = sum(1 for r in results if r.startswith("✅"))
+    log.info(f"  link: batch done installed={ok}/{len(chosen)}")
+    _edit_or_send(msg_id, f"🏁 Finito: {ok} film su {len(chosen)} in libreria.\n" + "\n".join(results)
+                  + ("\nLi trovi su Emby. I sottotitoli italiani mancanti li cerco al prossimo giro." if ok else ""))
 
 
 def _source_label(src):
@@ -8070,6 +8607,10 @@ def _offer_files(files, context_text, user_hints, msg_id, origin_url, intro="�
         return _edit_or_send(msg_id, f"🛑 Da <b>{html.escape(service or '?')}</b> non scarico niente: {reason}")
     if len(videos) == 1:
         return _offer_file(videos[0], user_hints, context_text, msg_id, origin_url=origin_url)
+    if not user_hints:
+        items, unknown = identify_films_in_files(videos)
+        if len(items) >= 2:
+            return _offer_film_batch(items, unknown, origin_url, msg_id, intro)
     sources = [{"kind": "file", "file": f, "label": _source_label(f)} for f in videos]
     return _offer_sources(origin_url, sources, context_text, user_hints, msg_id,
                           intro=f"{intro} ci sono {len(videos)} video")
@@ -8250,11 +8791,13 @@ def _download_to_quarantine(fc, tmp_dir, progress):
         path = download_mega(fc["ref"], tmp_dir)
         fc["name"] = clean_file_name(os.path.basename(path))
         return path
-    url = fc_direct_url(fc)
     ext = os.path.splitext(fc.get("name") or "")[1].lower()
     path = os.path.join(tmp_dir, "movie" + (ext if ext in _LINK_VIDEO_EXTS else ".bin"))
     declared = fc.get("size")
     limit = min(LINK_MAX_DOWNLOAD_BYTES, int(declared * 1.01) + 1024 * 1024) if declared else LINK_MAX_DOWNLOAD_BYTES
+    if method == "transferit":
+        return download_transferit(fc, path, limit, progress_cb=progress)
+    url = fc_direct_url(fc)
     return stream_download(url, path, limit, headers=fc.get("headers"), progress_cb=progress)
 
 
@@ -8277,24 +8820,17 @@ def verify_downloaded_video(path, fc, probe_runner=None):
     return media["duration"] or 0
 
 
-def do_link_download(key, tmdb_id, msg_id=None):
-    """Queue worker: download into quarantine, check, then install in the library."""
-    entry = load_requests().get("pending_links", {}).get(key)
-    if not entry or "file" not in entry:
-        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
-    film = next((c for c in entry["candidates"] if c["tmdb_id"] == tmdb_id), None)
-    if not film:
-        return _edit_or_send(msg_id, "⚠️ Film non valido. Incollami di nuovo il link.")
-    fc = entry["file"]
-    label = _film_label(film)
-    folder, already_in_library = _radarr_movie_folder(tmdb_id)
+def _download_film_to_library(fc, film, msg_id, head):
+    """Download one film into quarantine, check it, install it. Returns
+    ("installed", final_path, saved_subs) | ("in_library",) |
+    ("short", path, tmp_dir, duration, folder) — only "short" leaves the
+    quarantine in place. Link errors are raised; the quarantine is then gone."""
+    folder, already_in_library = _radarr_movie_folder(film["tmdb_id"])
     if already_in_library:
-        _drop_pending_link(key)
-        return _edit_or_send(msg_id, f"✅ <b>{html.escape(label)}</b> è già in libreria: non lo riscarico.")
-
+        return ("in_library",)
+    label = _film_label(film)
     tmp_dir = tempfile.mkdtemp(prefix="link_", dir=_link_staging_dir())
     keep_quarantine = False
-    head = f"⬇️ Scarico <b>{html.escape(label)}</b>\n{_file_summary(fc)}"
     last_edit = [0.0]
 
     def progress(downloaded, total):
@@ -8309,22 +8845,52 @@ def do_link_download(key, tmdb_id, msg_id=None):
         _edit_or_send(msg_id, f"{head}\n⏳ Inizio…")
         log.info(f"  link: download start host={fc.get('host')} service={fc.get('service')} size={fc.get('size')}")
         path = _download_to_quarantine(fc, tmp_dir, progress)
-        _edit_or_send(msg_id, f"🔍 Controllo il file di <b>{html.escape(label)}</b>…")
+        _edit_or_send(msg_id, f"{head}\n🔍 Controllo il file di <b>{html.escape(label)}</b>…")
         duration = verify_downloaded_video(path, fc)
         if duration < LINK_MIN_FILM_SECONDS:
+            keep_quarantine = True
+            return ("short", path, tmp_dir, duration, folder)
+        final_path, saved_subs = _install_film_file(fc, film, folder, path, tmp_dir, msg_id, head)
+        return ("installed", final_path, saved_subs)
+    finally:
+        if not keep_quarantine:
+            _clean_quarantine(tmp_dir)
+
+
+def do_link_download(key, tmdb_id, msg_id=None):
+    """Queue worker: download into quarantine, check, then install in the library."""
+    entry = load_requests().get("pending_links", {}).get(key)
+    if not entry or "file" not in entry:
+        return _edit_or_send(msg_id, "⚠️ Richiesta scaduta. Incollami di nuovo il link.")
+    film = next((c for c in entry["candidates"] if c["tmdb_id"] == tmdb_id), None)
+    if not film:
+        return _edit_or_send(msg_id, "⚠️ Film non valido. Incollami di nuovo il link.")
+    fc = entry["file"]
+    label = _film_label(film)
+    head = f"⬇️ Scarico <b>{html.escape(label)}</b>\n{_file_summary(fc)}"
+    try:
+        outcome = _download_film_to_library(fc, film, msg_id, head)
+        if outcome[0] == "in_library":
+            _drop_pending_link(key)
+            return _edit_or_send(msg_id, f"✅ <b>{html.escape(label)}</b> è già in libreria: non lo riscarico.")
+        if outcome[0] == "short":
+            _, path, tmp_dir, duration, folder = outcome
             requests_state = load_requests()
             pending = requests_state.setdefault("pending_links", {}).get(key)
-            if pending is not None:
-                pending.update(quarantine=path, tmp_dir=tmp_dir, tmdb_id=tmdb_id, folder=folder)
-                save_requests(requests_state)
-                keep_quarantine = True
+            if pending is None:
+                _clean_quarantine(tmp_dir)
+                return
+            pending.update(quarantine=path, tmp_dir=tmp_dir, tmdb_id=tmdb_id, folder=folder)
+            save_requests(requests_state)
             rows = [[{"text": "📥 Mettilo in libreria", "callback_data": f"link_keep:{key}:{tmdb_id}"}],
                     [{"text": "❌ Annulla", "callback_data": f"link_cancel:{key}"}]]
             return _edit_or_send(msg_id, f"⚠️ <b>{html.escape(label)}</b>: il video dura solo "
                                          f"{_format_duration(duration)}, poco per un film.\n"
                                          f"È fermo in quarantena, non in libreria. Lo tengo?",
                                  reply_markup={"inline_keyboard": rows})
-        _finish_link_install(key, entry, film, folder, path, tmp_dir, msg_id)
+        _, final_path, saved_subs = outcome
+        _drop_pending_link(key)
+        _send_installed(film, final_path, saved_subs, msg_id)
     except LinkCheckError as e:
         log.warning(f"  link: check failed check={e.check} host={fc.get('host')}")
         _edit_or_send(msg_id, f"🛑 Non ho messo <b>{html.escape(label)}</b> in libreria: controllo "
@@ -8343,9 +8909,6 @@ def do_link_download(key, tmdb_id, msg_id=None):
             f"❌ Non sono riuscito a scaricare <b>{html.escape(label)}</b>.\n"
             f"Dettagli: <code>{html.escape(str(e.__cause__ or e))[:200]}</code>\n"
             f"👉 Controlla che il link funzioni anche senza login, oppure prova /scarica {html.escape(film['title'])}.")
-    finally:
-        if not keep_quarantine:
-            _clean_quarantine(tmp_dir)
 
 
 def _clean_quarantine(tmp_dir):
@@ -8359,23 +8922,33 @@ def _clean_quarantine(tmp_dir):
         pass
 
 
-def _finish_link_install(key, entry, film, folder, path, tmp_dir, msg_id):
+def _install_film_file(fc, film, folder, path, tmp_dir, msg_id, head=""):
+    """Remux if needed, move into '<library>/<Title (Year)>/', save its subtitles."""
     label = _film_label(film)
     mkv_path = path
     if not path.lower().endswith(".mkv"):
-        _edit_or_send(msg_id, f"🔄 Converto in MKV (senza ricodificare) <b>{html.escape(label)}</b>…")
+        _edit_or_send(msg_id, (f"{head}\n" if head else "") + f"🔄 Converto in MKV (senza ricodificare) <b>{html.escape(label)}</b>…")
         mkv_path = remux_to_mkv(path, os.path.join(tmp_dir, "final.mkv"))
     final_path = install_to_library(mkv_path, film["title"], film.get("year"), folder_name=folder)
-    saved_subs = _save_link_subtitles(entry["file"].get("subtitles") or [], final_path, tmp_dir)
-    _drop_pending_link(key)
+    saved_subs = _save_link_subtitles(fc.get("subtitles") or [], final_path, tmp_dir)
     log.info(f"  link: installed tmdb={film['tmdb_id']} subtitles={len(saved_subs)}")
+    return final_path, saved_subs
+
+
+def _send_installed(film, final_path, saved_subs, msg_id):
     subs_line = f"💬 Ho salvato anche i sottotitoli: {', '.join(saved_subs)}.\n" if saved_subs else ""
     _edit_or_send(
         msg_id,
-        f"✅ <b>{html.escape(label)}</b> è in libreria.\n"
+        f"✅ <b>{html.escape(_film_label(film))}</b> è in libreria.\n"
         f"📁 <code>{html.escape(final_path)}</code>\n"
         f"{subs_line}"
         f"Lo trovi su Emby. I sottotitoli italiani mancanti li cerco al prossimo giro.")
+
+
+def _finish_link_install(key, entry, film, folder, path, tmp_dir, msg_id):
+    final_path, saved_subs = _install_film_file(entry["file"], film, folder, path, tmp_dir, msg_id)
+    _drop_pending_link(key)
+    _send_installed(film, final_path, saved_subs, msg_id)
 
 
 def do_link_install(key, tmdb_id, msg_id=None):
@@ -8404,10 +8977,12 @@ def _save_link_subtitles(subtitles, video_path, tmp_dir):
         try:
             if file_name_kind(sub.get("name")) != "subtitle":
                 continue
-            url = fc_direct_url(sub)
             ext = os.path.splitext(sub["name"])[1].lower()
             tmp_path = os.path.join(tmp_dir, "sub" + ext)
-            stream_download(url, tmp_path, LINK_SUBTITLE_MAX_BYTES, headers=sub.get("headers"))
+            if sub.get("method") == "transferit":
+                download_transferit(sub, tmp_path, LINK_SUBTITLE_MAX_BYTES)
+            else:
+                stream_download(fc_direct_url(sub), tmp_path, LINK_SUBTITLE_MAX_BYTES, headers=sub.get("headers"))
             lang = _subtitle_lang(sub["name"], tmp_path)
             dest = f"{base}.{lang}{ext}"
             if os.path.exists(dest):
@@ -8443,6 +9018,8 @@ def handle_link_callback(action, rest, cb_id, msg_id):
     if key not in pending:
         tg_answer_callback(cb_id, "⚠️ Richiesta scaduta")
         return
+    if action in ("link_bsel", "link_bpage", "link_bgo"):
+        return handle_film_batch_callback(action, key, number, cb_id, msg_id)
     if action == "link_src":
         tg_answer_callback(cb_id, "🔎 Guardo")
         if msg_id:
@@ -11468,7 +12045,8 @@ def process_callbacks(state, excludes):
                 handle_script_callback(action, data.partition(":")[2], cb_id, msg_id)
                 continue
 
-            if action in ("link_pick", "link_src", "link_cancel", "link_keep"):
+            if action in ("link_pick", "link_src", "link_cancel", "link_keep", "link_bsel", "link_bpage",
+                          "link_bgo"):
                 handle_link_callback(action, data.partition(":")[2], cb_id, msg_id)
                 continue
 
@@ -11944,6 +12522,9 @@ def process_callbacks(state, excludes):
                 dispatch_command(text, state, excludes)
             elif handle_oauth_return(msg["text"], msg.get("message_id")):
                 # Google's consent return address: never treated as a film link.
+                pass
+            elif handle_transferit_password(msg["text"], msg.get("message_id")):
+                # The transfer.it password Valerio was asked for: deleted, never logged.
                 pass
             elif handle_pasted_link(msg["text"].strip()):
                 # A pasted link means "get me this film"; the original casing is
@@ -12851,6 +13432,12 @@ def _process_queue_job(job, state):
     elif job_type == "link_source":
         log.info(f"  Queue: link_source key={job['key']} index={job['index']}")
         do_link_source(job["key"], job["index"], msg_id=job.get("msg_id"))
+    elif job_type == "link_batch":
+        log.info(f"  Queue: link_batch key={job['key']} all={job.get('all')}")
+        do_link_batch(job["key"], job.get("all"), msg_id=job.get("msg_id"))
+    elif job_type == "transferit_pw":
+        log.info("  Queue: transfer.it password check")
+        do_transferit_password(job["xh"], job["token"], job["text"], msg_id=job.get("msg_id"))
     elif job_type == "link_install":
         log.info(f"  Queue: link_install key={job['key']} tmdb_id={job['tmdb_id']}")
         do_link_install(job["key"], job["tmdb_id"], msg_id=job.get("msg_id"))

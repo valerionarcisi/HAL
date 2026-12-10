@@ -16,6 +16,7 @@ import urllib.error
 import urllib.response
 import urllib.parse
 import base64
+import struct
 import hashlib
 import subprocess
 import zlib
@@ -9592,3 +9593,396 @@ class TestScriptPrepAndTranslate(_ScriptFlowFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- transfer.it --------------------------------------------------------------------
+
+_TIT_URL = "https://transfer.it/t/I95RHAsTVTRD"
+_TIT_KEY = [0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10, 0x11121314, 0x15161718, 0x191a1b1c, 0x1d1e1f20]
+_HAS_OPENSSL = shutil.which("openssl") is not None
+
+
+def _tit_key_b64(words=_TIT_KEY):
+    return base64.urlsafe_b64encode(struct.pack(f">{len(words)}I", *words)).decode().rstrip("=")
+
+
+def _tit_node(h, name, size, t=0):
+    return {"h": h, "p": "ROOT", "t": t, "a": f"ATTR:{name}", "k": _tit_key_b64(), "s": size}
+
+
+def _tit_fetch(responses, calls=None):
+    """Fake MEGA API: responses maps the command name to its answer."""
+    def fetch(url, data=None, method=None, **kw):
+        if calls is not None:
+            calls.append((url, data))
+        return [responses[data[0]["a"]]]
+    return fetch
+
+
+def _tit_decrypt(attrs, key):
+    return {"n": attrs.split(":", 1)[1]} if attrs and attrs.startswith("ATTR:") else None
+
+
+class TestTransferIt(unittest.TestCase):
+    def setUp(self):
+        hal._transferit_pw.clear()
+
+    def tearDown(self):
+        hal._transferit_pw.clear()
+
+    def resolve(self, responses, calls=None):
+        return hal.resolve_transferit(_TIT_URL, fetch=_tit_fetch(responses, calls), decrypt=_tit_decrypt)
+
+    def test_handle_and_resolver(self):
+        self.assertEqual(hal.transferit_xh(_TIT_URL), "I95RHAsTVTRD")
+        self.assertEqual(hal.transferit_xh("https://transfer.it/t/I95RHAsTVTRD?x=1"), "I95RHAsTVTRD")
+        self.assertIsNone(hal.transferit_xh("https://transfer.it/start"))
+        self.assertEqual(hal.find_resolver(_TIT_URL)[0], "transfer.it")
+        self.assertIsNone(hal.find_resolver("https://transfer.it/start")[0])
+
+    def test_lists_files_with_size_and_subtitles(self):
+        calls = []
+        files = self.resolve({"xi": {"size": [30 * 1024 ** 3, 9, 1]}, "f": {"f": [
+            {"h": "ROOT", "p": "", "t": 1, "a": "ATTR:Drive Albert Serra", "k": _tit_key_b64(_TIT_KEY[:4])},
+            _tit_node("A1", "Pacifiction.2022.1080p.mkv", 5 * 1024 ** 3),
+            _tit_node("A2", "Liberte.2019.mkv", 4 * 1024 ** 3),
+            _tit_node("A3", "Pacifiction.2022.it.srt", 90000),
+            _tit_node("A4", "broken", 10) | {"k": "short"}]}}, calls)
+        self.assertEqual([f["name"] for f in files], ["Pacifiction.2022.1080p.mkv", "Liberte.2019.mkv"])
+        self.assertEqual(files[0]["size"], 5 * 1024 ** 3)
+        self.assertEqual(files[0]["method"], "transferit")
+        self.assertEqual(files[0]["transferit"]["h"], "A1")
+        self.assertEqual(files[0]["transferit"]["k"], _TIT_KEY)
+        self.assertEqual([s["name"] for s in files[0]["subtitles"]], ["Pacifiction.2022.it.srt"])
+        self.assertNotIn("x=", calls[0][0])  # xi is the anonymous peek
+        self.assertIn("x=I95RHAsTVTRD", calls[1][0])
+        self.assertTrue(calls[0][0].startswith("https://bt7.api.mega.co.nz/cs?"))
+
+    def test_errors_in_italian_codes(self):
+        for code, expected in [(-8, "expired"), (-9, "not_found"), (-16, "blocked"), (-17, "transfer_quota"),
+                               (-18, "busy"), (-11, "private")]:
+            with self.assertRaises(hal.ResolverError) as ctx:
+                self.resolve({"xi": code})
+            self.assertEqual(ctx.exception.code, expected)
+        self.assertIn("scaduto", hal._resolver_text(hal.ResolverError("expired", "transfer.it")))
+        self.assertIn("quota", hal._resolver_text(hal.ResolverError("transfer_quota", "transfer.it")))
+
+    def test_no_video(self):
+        with self.assertRaises(hal.ResolverError) as ctx:
+            self.resolve({"xi": {}, "f": {"f": [{"h": "ROOT", "p": "", "t": 1, "a": "x", "k": "y"}]}})
+        self.assertEqual(ctx.exception.code, "no_video")
+
+    def test_password_needed(self):
+        with self.assertRaises(hal.TransferItPassword) as ctx:
+            self.resolve({"xi": {"pw": 1}})
+        self.assertEqual(ctx.exception.xh, "I95RHAsTVTRD")
+        self.assertFalse(ctx.exception.wrong)
+        with self.assertRaises(hal.TransferItPassword):
+            self.resolve({"xi": {}, "f": -14})
+
+    def test_password_token_sent(self):
+        token = hal.transferit_password_token("I95RHAsTVTRD", " segreta ")
+        salt = hal._b64url_decode("I95RHAsTVTRD")[-6:] * 3
+        raw = hashlib.pbkdf2_hmac("sha256", b"segreta", salt, 100_000, 32)
+        self.assertEqual(token, base64.urlsafe_b64encode(raw).decode().rstrip("="))
+        self.assertNotIn("segreta", token)
+        hal._transferit_pw["I95RHAsTVTRD"] = token
+        calls = []
+        self.resolve({"xi": {"pw": 1}, "f": {"f": [_tit_node("A1", "Liberte.2019.mkv", 10)]}}, calls)
+        self.assertIn(f"pw={token}", calls[1][0])
+
+    def test_review_does_not_ask_content_type(self):
+        fc = hal._file("transfer.it", name="Liberte.2019.mkv", size=4 * 1024 ** 3, method="transferit", ref=_TIT_URL)
+        verdict, problems = hal.review_file(fc, free_bytes=10 ** 13)
+        self.assertEqual(verdict, "ok", problems)
+
+    @unittest.skipUnless(_HAS_OPENSSL, "openssl not installed")
+    def test_attribute_decryption(self):
+        plain = b"MEGA" + json.dumps({"n": "Tardes.de.Soledad.2024.mkv"}).encode()
+        plain += b"\0" * (-len(plain) % 16)
+        enc = subprocess.run(["openssl", "enc", "-aes-128-cbc", "-nopad", "-K", hal._mega_aes_key(_TIT_KEY).hex(),
+                              "-iv", "0" * 32], input=plain, capture_output=True).stdout
+        attrs_b64 = base64.urlsafe_b64encode(enc).decode().rstrip("=")
+        self.assertEqual(hal.decrypt_mega_attrs(attrs_b64, _TIT_KEY), {"n": "Tardes.de.Soledad.2024.mkv"})
+        self.assertIsNone(hal.decrypt_mega_attrs(attrs_b64, [1, 2, 3, 4, 5, 6, 7, 8]))
+        self.assertIsNone(hal.decrypt_mega_attrs("!!", _TIT_KEY))
+
+    def fc(self, size):
+        return hal._file("transfer.it", name="Liberte.2019.mkv", size=size, method="transferit", ref=_TIT_URL,
+                         transferit={"xh": "I95RHAsTVTRD", "h": "A1", "k": _TIT_KEY})
+
+    @unittest.skipUnless(_HAS_OPENSSL, "openssl not installed")
+    def test_download_decrypts_into_quarantine(self):
+        plain = b"\x1a\x45\xdf\xa3" + bytes(range(256)) * 40
+        iv = struct.pack(">2I", *_TIT_KEY[4:6]) + b"\0" * 8
+        enc = subprocess.run(["openssl", "enc", "-aes-128-ctr", "-K", hal._mega_aes_key(_TIT_KEY).hex(),
+                              "-iv", iv.hex()], input=plain, capture_output=True).stdout
+        self.assertNotEqual(enc, plain)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        dest = os.path.join(tmp, "movie.mkv")
+        seen = []
+        opener = lambda req, timeout=60: (seen.append(req.full_url), _FakeResponse(
+            enc, {"Content-Type": "application/octet-stream", "Content-Length": str(len(enc))}))[1]
+        fetch = _tit_fetch({"g": {"g": "https://gfs270n1.userstorage.mega.co.nz/dl/tok", "s": len(enc)}})
+        hal.download_transferit(self.fc(len(plain)), dest, 10 ** 9, opener=opener, fetch=fetch, chunk_size=1000)
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), plain)
+        self.assertEqual(seen, ["https://gfs270n1.userstorage.mega.co.nz/dl/tok"])
+
+    def test_download_quota_and_limits(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        dest = os.path.join(tmp, "movie.mkv")
+        fetch = _tit_fetch({"g": {"g": "https://gfs1.userstorage.mega.co.nz/dl/t"}})
+
+        def quota(req, timeout=60):
+            raise urllib.error.HTTPError(req.full_url, 509, "Bandwidth", {}, None)
+        with self.assertRaises(hal.ResolverError) as ctx:
+            hal.download_transferit(self.fc(100), dest, 10 ** 9, opener=quota, fetch=fetch)
+        self.assertEqual(ctx.exception.code, "transfer_quota")
+        big = lambda req, timeout=60: _FakeResponse(b"x" * 10, {"Content-Length": str(10 ** 10)})
+        with self.assertRaises(hal.LinkCheckError):
+            hal.download_transferit(self.fc(100), dest, 10 ** 9, opener=big, fetch=fetch)
+        self.assertFalse(os.path.exists(dest))
+        with self.assertRaises(hal.ResolverError):
+            hal.download_transferit(self.fc(100), dest, 10 ** 9, opener=big, fetch=_tit_fetch({"g": {"g": "http://x"}}))
+        page = lambda req, timeout=60: _FakeResponse(b"<html>", {"Content-Type": "text/html"})
+        with self.assertRaises(hal.LinkCheckError):
+            hal.download_transferit(self.fc(100), dest, 10 ** 9, opener=page, fetch=fetch)
+
+
+class TestTransferItPasswordFlow(_LinkFlowFixture):
+    def setUp(self):
+        super().setUp()
+        hal._transferit_pw.clear()
+        self.deleted = []
+        self._p = patch.object(hal, "tg_delete_message", side_effect=self.deleted.append)
+        self._p.start()
+
+    def tearDown(self):
+        self._p.stop()
+        hal._transferit_pw.clear()
+        super().tearDown()
+
+    def test_expired_link_explained(self):
+        with patch.object(hal, "_fetch_json", return_value=[-8]):
+            hal.do_link(_TIT_URL, progress_msg_id=7)
+        self.assertIn("scaduto", self.last_text())
+        self.assertIn("transfer.it", self.last_text())
+
+    def test_asks_password_then_deletes_message(self):
+        with patch.object(hal, "resolve_transferit", side_effect=hal.TransferItPassword("I95RHAsTVTRD")), \
+                patch.object(hal, "LINK_RESOLVERS", [("transfer.it", lambda h, u: True, hal.resolve_transferit)]):
+            hal.do_link(_TIT_URL, progress_msg_id=7)
+        self.assertIn("protetto da password", self.last_text())
+        self.assertIn("cancello subito", self.last_text())
+        self.assertEqual(self.requests["pending_transferit_pw"]["xh"], "I95RHAsTVTRD")
+        with self.assertLogs(hal.log, level="INFO") as logs:
+            hal.log.info("marker")
+            self.assertTrue(hal.handle_transferit_password("Segreto!42", 99))
+        self.assertEqual(self.deleted, [99])
+        job = hal.download_queue.get_nowait()
+        self.assertEqual(job["type"], "transferit_pw")
+        self.assertEqual(job["token"], hal.transferit_password_token("I95RHAsTVTRD", "Segreto!42"))
+        self.assertNotIn("Segreto!42", json.dumps(job))
+        self.assertNotIn("Segreto!42", json.dumps(self.requests))
+        self.assertFalse(any("Segreto" in line for line in logs.output))
+        self.assertNotIn("pending_transferit_pw", self.requests)
+
+    def test_without_pending_request_text_is_not_a_password(self):
+        self.assertFalse(hal.handle_transferit_password("ciao", 5))
+        self.assertEqual(self.deleted, [])
+
+    def test_link_or_old_request_is_not_taken_as_password(self):
+        self.requests["pending_transferit_pw"] = {"xh": "I95RHAsTVTRD", "text": _TIT_URL, "msg_id": 7,
+                                                  "ts": time.time()}
+        self.assertFalse(hal.handle_transferit_password("https://example.com/x", 5))
+        self.requests["pending_transferit_pw"] = {"xh": "I95RHAsTVTRD", "text": _TIT_URL, "msg_id": 7, "ts": 0}
+        self.assertFalse(hal.handle_transferit_password("pw", 5))
+        self.assertEqual(self.deleted, [])
+
+    def test_cancel(self):
+        self.requests["pending_transferit_pw"] = {"xh": "I95RHAsTVTRD", "text": _TIT_URL, "msg_id": 7,
+                                                  "ts": time.time()}
+        self.assertTrue(hal.handle_transferit_password("annulla", 5))
+        self.assertIn("lascio perdere", self.last_text())
+        self.assertTrue(hal.download_queue.empty())
+
+    def test_right_password_reads_the_link_again(self):
+        relinked = []
+        with patch.object(hal, "_fetch_json", return_value=[1]), \
+                patch.object(hal, "do_link", side_effect=lambda t, progress_msg_id=None: relinked.append(t)):
+            hal.do_transferit_password("I95RHAsTVTRD", "TOKEN", _TIT_URL, msg_id=7)
+        self.assertEqual(relinked, [_TIT_URL])
+        self.assertEqual(hal._transferit_pw["I95RHAsTVTRD"], "TOKEN")
+
+    def test_wrong_password_asks_again(self):
+        with patch.object(hal, "_fetch_json", return_value=[0]):
+            hal.do_transferit_password("I95RHAsTVTRD", "TOKEN", _TIT_URL, msg_id=7)
+        self.assertIn("non è giusta", self.last_text())
+        self.assertNotIn("I95RHAsTVTRD", hal._transferit_pw)
+        self.assertIn("pending_transferit_pw", self.requests)
+
+
+# --- links with several films ---------------------------------------------------------
+
+_SERRA = {"Tardes de Soledad": (1, 2024), "Pacifiction": (2, 2022), "Liberte": (3, 2019),
+          "La Mort de Louis XIV": (4, 2016), "Story of My Death": (5, 2013), "Birdsong": (6, 2008),
+          "Honour of the Knights": (7, 2006)}
+
+
+def _serra_search(q, year=None, limit=5):
+    for title, (tmdb_id, y) in _SERRA.items():
+        if title.lower() == q.lower():
+            return [_cand(tmdb_id, title, y)]
+    return []
+
+
+def _serra_files():
+    files = [_fc(service="transfer.it", name=f"{t.replace(' ', '.')}.{y}.1080p.mkv", size=(i + 3) * 1024 ** 3,
+                 content_type=None) for i, (t, (_, y)) in enumerate(_SERRA.items())]
+    files.append(_fc(service="transfer.it", name="Pacifiction.2022.720p.mkv", size=1024 ** 3))
+    files.append(_fc(service="transfer.it", name="trailer.mkv", size=30 * 1024 ** 2))
+    subs = [_fc(service="transfer.it", name="Pacifiction.2022.1080p.it.srt", size=9000),
+            _fc(service="transfer.it", name="Liberte.2019.en.srt", size=9000)]
+    for f in files:
+        f["subtitles"] = subs
+    return files
+
+
+class TestFilmBatch(_LinkFlowFixture):
+    def setUp(self):
+        super().setUp()
+        hal.tmdb_search_movies = _serra_search
+
+    def offer(self, files=None):
+        hal._offer_files(files or _serra_files(), "", [], 7, origin_url=_TIT_URL, intro="📁 Nel link")
+        key = next(iter(self.requests["pending_links"]))
+        return key, self.requests["pending_links"][key]
+
+    def markup(self):
+        return self.edited[-1][2]["reply_markup"]["inline_keyboard"]
+
+    def test_several_films_get_a_film_list(self):
+        os.makedirs(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Birdsong (2008)"))
+        _write(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Birdsong (2008)", "Birdsong (2008).mkv"), b"x")
+        key, entry = self.offer()
+        text = self.last_text()
+        self.assertIn("7 film", text)
+        self.assertIn("Tardes de Soledad (2024)", text)
+        self.assertIn("Birdsong (2008)</b> · 8.0 GB — 📚 già in libreria", text.replace(",", "."))
+        self.assertIn("trailer.mkv", text)  # not recognised, said, not offered
+        self.assertEqual([it["film"]["tmdb_id"] for it in entry["batch"]], [1, 2, 3, 4, 5, 6, 7])
+        pacifiction = entry["batch"][1]["file"]
+        self.assertEqual(pacifiction["name"], "Pacifiction.2022.1080p.mkv")  # largest copy wins
+        self.assertEqual([s["name"] for s in pacifiction["subtitles"]], ["Pacifiction.2022.1080p.it.srt"])
+        self.assertEqual([s["name"] for s in entry["batch"][2]["file"]["subtitles"]], ["Liberte.2019.en.srt"])
+        self.assertEqual(entry["batch"][0]["file"]["subtitles"], [])
+        rows = self.markup()
+        self.assertEqual(len([r for r in rows if r[0]["callback_data"].startswith("link_bsel:")]), 6)  # page 1
+        self.assertTrue(any(b["callback_data"] == f"link_bpage:{key}:1" for r in rows for b in r))
+        self.assertIn("Tutti quelli nuovi (6)", json.dumps(rows, ensure_ascii=False))
+        self.assertTrue(hal.download_queue.empty())
+
+    def test_same_film_or_hints_keep_the_old_question(self):
+        files = [_fc(name="Pacifiction.2022.1080p.mkv"), _fc(name="Pacifiction.2022.720p.mkv")]
+        hal._offer_files(files, "", [], 7, origin_url=_TIT_URL)
+        self.assertTrue(self.last_buttons()[0]["callback_data"].startswith("link_src:"))
+
+    def test_toggle_page_and_go(self):
+        key, _ = self.offer()
+        hal.handle_link_callback("link_bsel", f"{key}:0", "cb", 7)
+        hal.handle_link_callback("link_bsel", f"{key}:2", "cb", 7)
+        hal.handle_link_callback("link_bsel", f"{key}:2", "cb", 7)
+        self.assertEqual(self.requests["pending_links"][key]["selected"], [0])
+        self.assertIn("Scarica 1 scelto", json.dumps(self.markup(), ensure_ascii=False))
+        hal.handle_link_callback("link_bpage", f"{key}:1", "cb", 7)
+        labels = [r[0]["text"] for r in self.markup() if r[0]["callback_data"].startswith("link_bsel:")]
+        self.assertEqual(len(labels), 1)
+        self.assertIn("Honour of the Knights", labels[0])
+        hal.handle_link_callback("link_bgo", f"{key}:0", "cb", 7)
+        job = hal.download_queue.get_nowait()
+        self.assertEqual((job["type"], job["key"], job["all"]), ("link_batch", key, False))
+
+    def test_film_in_library_cannot_be_selected(self):
+        os.makedirs(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Birdsong (2008)"))
+        _write(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Birdsong (2008)", "Birdsong (2008).mkv"), b"x")
+        key, _ = self.offer()
+        answers = []
+        hal.tg_answer_callback = lambda cb, text="": answers.append(text)
+        hal.handle_link_callback("link_bsel", f"{key}:5", "cb", 7)
+        self.assertEqual(self.requests["pending_links"][key]["selected"], [])
+        self.assertIn("già in libreria", answers[-1])
+
+    def run_batch(self, key, take_all, outcomes=None):
+        done = []
+
+        def fake(fc, film, msg_id, head):
+            done.append((film["title"], head))
+            out = (outcomes or {}).get(film["title"])
+            if isinstance(out, Exception):
+                raise out
+            return out or ("installed", f"/films/{film['title']}.mkv", [])
+        with patch.object(hal, "_download_film_to_library", side_effect=fake):
+            hal.do_link_batch(key, take_all, msg_id=7)
+        return done
+
+    def test_all_new_films_one_at_a_time(self):
+        os.makedirs(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Birdsong (2008)"))
+        _write(os.path.join(hal.CERCA_DOWNLOAD_DIR, "Birdsong (2008)", "Birdsong (2008).mkv"), b"x")
+        key, _ = self.offer()
+        done = self.run_batch(key, True, {"Liberte": ("short", "/q/m", None, 300.0, None)})
+        self.assertEqual([d[0] for d in done], ["Tardes de Soledad", "Pacifiction", "Liberte",
+                                                "La Mort de Louis XIV", "Story of My Death", "Honour of the Knights"])
+        self.assertIn("Film 1 di 6", done[0][1])
+        self.assertIn("Film 6 di 6", done[5][1])
+        self.assertIn("5 film su 6", self.last_text())
+        self.assertIn("dura solo", self.last_text())
+        self.assertNotIn(key, self.requests["pending_links"])
+
+    def test_not_enough_space_downloads_nothing(self):
+        key, _ = self.offer()
+        hal._free_bytes = lambda path: 10 * 1024 ** 3
+        done = self.run_batch(key, True)
+        self.assertEqual(done, [])
+        self.assertIn("Scegline meno", self.last_text())
+        self.assertIn(key, self.requests["pending_links"])
+
+    def test_quota_stops_the_rest(self):
+        key, _ = self.offer()
+        done = self.run_batch(key, True, {"Pacifiction": hal.ResolverError("transfer_quota", "transfer.it")})
+        self.assertEqual(len(done), 2)
+        text = self.last_text()
+        self.assertIn("1 film su 7", text)
+        self.assertIn("quota", text)
+        self.assertIn("non provato", text)
+
+    def test_nothing_chosen(self):
+        key, _ = self.offer()
+        done = self.run_batch(key, False)
+        self.assertEqual(done, [])
+        self.assertIn("Non hai scelto", self.last_text())
+
+    def test_subtitle_matching(self):
+        subs = [{"name": "Heat.1995.ita.srt"}, {"name": "Heat (1995) English.srt"}, {"name": "Other.2001.srt"},
+                {"name": "x.srt"}]
+        got = hal._subtitles_for_video("Heat.1995.1080p.BluRay.mkv", subs, "Heat")
+        self.assertEqual([s["name"] for s in got], ["Heat.1995.ita.srt", "Heat (1995) English.srt"])
+
+
+class TestBatchDownloadReal(_LinkFlowFixture):
+    """One film of a batch through the real quarantine, checks and install."""
+    MKV = b"\x1a\x45\xdf\xa3" + b"\x00" * 60
+
+    def test_film_goes_in_its_own_folder(self):
+        fc = _fc(name="Pacifiction.2022.mkv", size=len(self.MKV))
+        film = _cand(2, "Pacifiction", 2022)
+        with patch.object(hal, "safe_urlopen", side_effect=lambda req, timeout=60: _FakeResponse(
+                self.MKV, {"Content-Type": "video/x-matroska", "Content-Length": str(len(self.MKV))})):
+            outcome = hal._download_film_to_library(fc, film, 7, "🎞 Film 1 di 2: <b>Pacifiction (2022)</b>")
+        self.assertEqual(outcome[0], "installed")
+        self.assertEqual(outcome[1], os.path.join(hal.CERCA_DOWNLOAD_DIR, "Pacifiction (2022)", "Pacifiction (2022).mkv"))
+        self.assertTrue(os.path.isfile(outcome[1]))
+        self.assertFalse(os.path.exists(os.path.join(hal.CERCA_DOWNLOAD_DIR, ".hal-incoming")))
+        self.assertIn("Film 1 di 2", self.edited[0][1])
