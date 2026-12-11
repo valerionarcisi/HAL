@@ -13,6 +13,7 @@ Features:
 Runs as a long-running service (in Docker).
 """
 
+import errno
 import os
 import sys
 import struct
@@ -307,7 +308,12 @@ def save_excludes(excludes):
 # TELEGRAM API
 # =============================================================================
 
-def tg_request(method, data=None):
+# The TCP connection was never made, so Telegram got nothing: resending cannot
+# duplicate a message. (A dead IPv4 route surfaces as ENETUNREACH, from IPv6.)
+_TG_NOT_CONNECTED = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED, errno.ENETDOWN}
+
+
+def tg_request(method, data=None, retries=0):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
     try:
         if data:
@@ -327,6 +333,12 @@ def tg_request(method, data=None):
         log.error(f"Telegram API error ({method}): {e}")
         return None
     except Exception as e:
+        reason = getattr(e, "reason", None)
+        unsent = isinstance(reason, socket.gaierror) or getattr(reason, "errno", None) in _TG_NOT_CONNECTED
+        if retries > 0 and unsent:
+            log.warning(f"Telegram unreachable ({method}), retrying: {e}")
+            time.sleep(2)
+            return tg_request(method, data, retries - 1)
         log.error(f"Telegram API error ({method}): {e}")
         return None
 
@@ -372,7 +384,7 @@ def tg_send(text, reply_markup=None, parse_mode="HTML"):
         data["parse_mode"] = parse_mode
     if reply_markup:
         data["reply_markup"] = reply_markup
-    return tg_request("sendMessage", data)
+    return tg_request("sendMessage", data, retries=2)
 
 
 def tg_answer_callback(callback_id, text=""):
@@ -398,7 +410,7 @@ def tg_edit_message(message_id, text, reply_markup=None, parse_mode="HTML"):
         payload["parse_mode"] = parse_mode
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    return tg_request("editMessageText", payload)
+    return tg_request("editMessageText", payload, retries=2)
 
 
 def tg_answer_inline_query(inline_query_id, results, cache_time=30):
@@ -11739,6 +11751,19 @@ def _send_drive_connect(note=""):
         reply_markup={"inline_keyboard": [[{"text": "🔑 Collega Google Drive", "url": link}]]})
 
 
+def _script_pick_data(key, idx, f):
+    """Point at the Drive id: the list is re-read, so a position can shift under an old button."""
+    data = f"scr_pick:{key}:{f['id']}"
+    return data if len(data.encode()) <= 64 else f"scr_pick:{key}:{idx}"
+
+
+def _script_picked_file(files, choice):
+    for f in files:
+        if f["id"] == choice:
+            return f
+    return files[int(choice)] if choice.isdigit() and len(choice) < 4 and int(choice) < len(files) else None
+
+
 def _script_list_markup(key, entry, page):
     files = entry.get("files", [])
     pages = max(1, (len(files) + SCRIPT_LIST_PAGE_SIZE - 1) // SCRIPT_LIST_PAGE_SIZE)
@@ -11750,7 +11775,7 @@ def _script_list_markup(key, entry, page):
     start = page * SCRIPT_LIST_PAGE_SIZE
     for idx, f in enumerate(files[start:start + SCRIPT_LIST_PAGE_SIZE], start):
         name = re.sub(r"\.pdf$", "", f["name"], flags=re.I)
-        rows.append([{"text": f"📄 {name[:42]} · {_script_size(f['size'])}", "callback_data": f"scr_pick:{key}:{idx}"}])
+        rows.append([{"text": f"📄 {name[:42]} · {_script_size(f['size'])}", "callback_data": _script_pick_data(key, idx, f)}])
     nav = []
     if page > 0:
         nav.append({"text": "◀️", "callback_data": f"scr_page:{key}:{page - 1}"})
@@ -11760,7 +11785,8 @@ def _script_list_markup(key, entry, page):
         nav.append({"text": "▶️", "callback_data": f"scr_page:{key}:{page + 1}"})
     if nav:
         rows.append(nav)
-    rows.append([{"text": "❌ Annulla", "callback_data": f"scr_cancel:{key}"}])
+    rows.append([{"text": "🔄 Aggiorna", "callback_data": f"scr_page:{key}:0"},
+                 {"text": "❌ Annulla", "callback_data": f"scr_cancel:{key}"}])
     return {"inline_keyboard": rows}
 
 
@@ -11910,7 +11936,16 @@ def handle_script_callback(action, rest, cb_id, msg_id):
         except (IndexError, ValueError):
             tg_answer_callback(cb_id, "⚠️ Errore")
             return
-        tg_answer_callback(cb_id, "")
+        # Every tap re-reads the folder, so an old message never shows an old list.
+        note = ""
+        if gdrive_configured() and gdrive_connected():
+            try:
+                entry["files"] = drive_list_scripts()
+                _save_pending_script(key, entry)
+                note = f"🔄 {len(entry['files'])} copioni nella cartella"
+            except DriveError:
+                note = "⚠️ Drive non risponde: elenco di prima"
+        tg_answer_callback(cb_id, note)
         if msg_id:
             tg_edit_message(msg_id, "📝 <b>Quale copione traduco?</b>", reply_markup=_script_list_markup(key, entry, page))
         return
@@ -11919,11 +11954,11 @@ def handle_script_callback(action, rest, cb_id, msg_id):
         if choice == "c" and entry.get("chat_file"):
             source = {"origin": "chat", **entry["chat_file"]}
         else:
-            try:
-                source = {"origin": "drive", **entry["files"][int(choice)]}
-            except (ValueError, IndexError):
-                tg_answer_callback(cb_id, "⚠️ Errore")
+            picked = _script_picked_file(entry.get("files", []), choice)
+            if not picked:
+                tg_answer_callback(cb_id, "⚠️ Non è più nella cartella: premi 🔄 Aggiorna")
                 return
+            source = {"origin": "drive", **picked}
         entry["source"] = source
         _save_pending_script(key, entry)
         tg_answer_callback(cb_id, "📖 Leggo il copione…")

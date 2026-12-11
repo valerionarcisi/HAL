@@ -9365,6 +9365,25 @@ class _ScriptFlowFixture(_DriveFixture):
         return [b for row in markup["inline_keyboard"] for b in row]
 
 
+class TestTelegramRetry(unittest.TestCase):
+    def call(self, *errors):
+        ok = MagicMock()
+        ok.__enter__.return_value.read.return_value = b'{"ok": true}'
+        with patch("urllib.request.urlopen", side_effect=[*errors, ok]) as m, patch("time.sleep"):
+            return hal.tg_request("sendMessage", {"text": "x"}, retries=2), m.call_count
+
+    def test_unreachable_is_retried(self):
+        err = urllib.error.URLError(OSError(101, "Network is unreachable"))
+        self.assertEqual(self.call(err, err), ({"ok": True}, 3))
+
+    def test_gives_up_after_retries(self):
+        err = urllib.error.URLError(OSError(101, "Network is unreachable"))
+        self.assertEqual(self.call(err, err, err), (None, 3))
+
+    def test_reset_is_not_retried_because_it_may_have_arrived(self):
+        self.assertEqual(self.call(urllib.error.URLError(OSError(104, "reset"))), (None, 1))
+
+
 class TestCopioneCommand(_ScriptFlowFixture):
     def test_registered_with_aliases(self):
         self.assertIs(hal._find_command("/copione")["handler"], hal._cmd_copione)
@@ -9407,6 +9426,35 @@ class TestCopioneCommand(_ScriptFlowFixture):
         hal.handle_script_callback("scr_page", f"{key}:1", "cb", 5)
         page2 = [b["callback_data"] for b in self.buttons(self.edited[-1][2]["reply_markup"])]
         self.assertEqual(sum(d.startswith("scr_pick") for d in page2), 3)
+
+    def test_paging_and_refresh_reread_the_folder(self):
+        self.connect()
+        hal.drive_list_scripts = lambda: [{"id": "old", "name": "Old.pdf", "size": 1}]
+        hal._cmd_copione("", {}, set())
+        key = list(self.requests["pending_scripts"])[0]
+        hal.drive_list_scripts = lambda: [{"id": "new", "name": "Nebraska.pdf", "size": 1},
+                                          {"id": "old", "name": "Old.pdf", "size": 1}]
+        hal.handle_script_callback("scr_page", f"{key}:0", "cb", 5)
+        self.assertIn("Nebraska", self.buttons(self.edited[-1][2]["reply_markup"])[0]["text"])
+        hal.handle_script_callback("scr_pick", f"{key}:old", "cb", 5)
+        self.assertEqual(self.requests["pending_scripts"][key]["source"]["name"], "Old.pdf")
+
+    def test_refresh_keeps_the_old_list_when_drive_is_down(self):
+        self.connect()
+        hal.drive_list_scripts = lambda: [{"id": "old", "name": "Old.pdf", "size": 1}]
+        hal._cmd_copione("", {}, set())
+        key = list(self.requests["pending_scripts"])[0]
+
+        def boom():
+            raise hal.DriveError("unavailable")
+        hal.drive_list_scripts = boom
+        hal.handle_script_callback("scr_page", f"{key}:0", "cb", 5)
+        self.assertIn("Old", self.buttons(self.edited[-1][2]["reply_markup"])[0]["text"])
+
+    def test_pick_of_a_file_gone_from_the_folder_does_nothing(self):
+        self.requests["pending_scripts"] = {"k": {"files": [], "created": time.time()}}
+        hal.handle_script_callback("scr_pick", "k:gone", "cb", 5)
+        self.assertTrue(hal.script_queue.empty())
 
     def test_chat_pdf_offered_first(self):
         self.connect()
