@@ -135,6 +135,11 @@ class TestTranscript(unittest.TestCase):
         )
         self.assertEqual(la.vtt_to_paragraphs(vtt), "[0:00:01] Ciao a tutti. Oggi parliamo.\n\n[1:02:03] Seconda parte.")
 
+    def test_missing_punctuation_still_gets_paragraphs(self):
+        vtt = "".join(f"00:{m:02d}:00.000 --> 00:{m:02d}:50.000\nparola {m}\n\n" for m in range(5))
+        starts = [p[:9] for p in la.vtt_to_paragraphs(vtt).split("\n\n")]
+        self.assertEqual(starts, ["[0:00:00]", "[0:02:00]", "[0:04:00]"])
+
     def test_repeated_cue_appears_once(self):
         vtt = "00:01.000 --> 00:02.000\nEcco.\n\n00:02.000 --> 00:03.000\nEcco.\n"
         self.assertEqual(la.vtt_to_paragraphs(vtt), "[0:00:01] Ecco.")

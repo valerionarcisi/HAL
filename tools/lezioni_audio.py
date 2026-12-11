@@ -337,7 +337,10 @@ def vtt_to_paragraphs(vtt, seconds_per_paragraph=60):
         text = " ".join(re.sub(r"<[^>]+>", "", text).split())
         if not text or text == last:
             continue
-        if words and at - start >= seconds_per_paragraph and re.search(r"[.?!…]$", words[-1]):
+        elapsed = at - start if words else 0
+        # Automatic transcripts may lose punctuation for minutes: cut anyway at twice the length.
+        sentence_ended = bool(words) and re.search(r"[.?!…]$", words[-1])
+        if elapsed >= 2 * seconds_per_paragraph or (elapsed >= seconds_per_paragraph and sentence_ended):
             paragraphs.append((start, " ".join(words)))
             words = []
         if not words:
