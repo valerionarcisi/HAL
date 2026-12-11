@@ -9614,6 +9614,83 @@ class TestScriptPrepAndTranslate(_ScriptFlowFixture):
         self.assertIn("Copioni tradotti: 2", self.sent[-1][0])
 
 
+class TestLessons(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for name in ("13 - Extra.mp3", "04 - Dal libro al soggetto.mp3", "05 - Partial.mp4.part", "notes.txt"):
+            with open(os.path.join(self.dir, name), "wb") as f:
+                f.write(b"MP3DATA")
+        for target, value in (("LESSONS_DIR", self.dir), ("lesson_queue", hal.Queue())):
+            p = patch.object(hal, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_only_finished_mp3s_in_course_order(self):
+        self.assertEqual([(n, t) for n, t, _ in hal.find_lessons()], [(4, "Dal libro al soggetto"), (13, "Extra")])
+
+    def test_command_lists_one_button_each_plus_all(self):
+        with patch.object(hal, "tg_send") as send:
+            hal.dispatch_command("/lezioni", {}, set())
+        rows = send.call_args.kwargs["reply_markup"]["inline_keyboard"]
+        self.assertEqual([r[0]["callback_data"] for r in rows], ["les_send:4", "les_send:13", "les_send:all"])
+
+    def test_missing_folder(self):
+        with patch.object(hal, "LESSONS_DIR", "/nonexistent"), patch.object(hal, "tg_send") as send:
+            hal.dispatch_command("/lessons", {}, set())
+        self.assertIn("vuota", send.call_args.args[0])
+        self.assertNotIn("reply_markup", send.call_args.kwargs)
+
+    def test_long_labels_stay_distinct(self):
+        labels = {hal._lesson_label(1, "Extra (dal corso molto lungo con un nome) " + end)
+                  for end in ("La struttura – Prima parte", "La struttura – Seconda parte")}
+        self.assertEqual(len(labels), 2)
+
+    def test_tap_queues_one_or_all(self):
+        with patch.object(hal, "tg_answer_callback"):
+            hal.handle_lesson_callback("13", "cb")
+            self.assertEqual(hal.lesson_queue.get_nowait()[0], 13)
+            hal.handle_lesson_callback("all", "cb")
+        self.assertEqual([hal.lesson_queue.get_nowait()[0] for _ in range(2)], [4, 13])
+
+    def test_unknown_tap_queues_nothing(self):
+        with patch.object(hal, "tg_answer_callback") as answer:
+            hal.handle_lesson_callback("../state.json", "cb")
+        self.assertIn("/lezioni", answer.call_args.args[1])
+        self.assertTrue(hal.lesson_queue.empty())
+
+    def test_upload_body(self):
+        resp = MagicMock()
+        resp.__enter__.return_value.read.return_value = b'{"ok": true}'
+        _, title, path = hal.find_lessons()[0]
+        with patch.object(hal, "probe_audio_seconds", return_value=5100), \
+             patch.object(hal.urllib.request, "urlopen", return_value=resp) as urlopen:
+            self.assertTrue(hal.tg_send_audio(path, title, "Lezioni"))
+        body = urlopen.call_args.args[0].data
+        self.assertIn(b'name="duration"\r\n\r\n5100\r\n', body)
+        self.assertIn(b"MP3DATA\r\n--", body)
+
+    def test_upload_error_hides_the_bot_token(self):
+        error = OSError("https://api.telegram.org/botSECRET/sendAudio")
+        with patch.object(hal, "probe_audio_seconds", return_value=None), \
+             patch.object(hal.urllib.request, "urlopen", side_effect=error), \
+             patch.object(hal.log, "error") as logged:
+            self.assertFalse(hal.tg_send_audio(hal.find_lessons()[0][2], "t", "p"))
+        self.assertNotIn("SECRET", logged.call_args.args[0])
+
+    def test_too_big_is_not_sent(self):
+        with patch.object(hal, "TG_MAX_UPLOAD_BYTES", 3), patch.object(hal, "tg_send") as send, \
+             patch.object(hal, "tg_send_audio") as audio:
+            hal.do_send_lesson(*hal.find_lessons()[0])
+        audio.assert_not_called()
+        self.assertIn("50 MB", send.call_args.args[0])
+
+    def test_failed_upload_is_reported(self):
+        with patch.object(hal, "tg_send") as send, patch.object(hal, "tg_send_audio", return_value=False):
+            hal.do_send_lesson(*hal.find_lessons()[0])
+        self.assertIn("Non riesco", send.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()
 

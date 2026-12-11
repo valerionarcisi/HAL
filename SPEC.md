@@ -282,6 +282,11 @@ A free-text message containing a link (`http(s)://` or `magnet:`) is not a libra
 
 Install: `remux_to_mkv` if not MKV (no re-encode), `install_to_library(..., folder_name=<Radarr folder>)` + `DownloadedMoviesScan`; subtitles from the same folder saved as `<film>.<lang>.srt|ass`. The film is added to Radarr without search first; if Radarr already has a file, HAL stops.
 
+### Course lessons (`/lezioni`)
+- Lists `NN - title.mp3` files in `LESSONS_DIR` (default `/config/lezioni`); other names are ignored, so a partial download never shows up.
+- Callback `les_send:<number|all>` is matched against the listing (never used as a path) and queued on `lesson_queue`; `_lesson_worker` uploads with `sendAudio`, one at a time, with the duration from `ffprobe`. Limit 50 MB (Bot API).
+- HAL never downloads lessons: `tools/lezioni_audio.py` does, on the Mac.
+
 ### Script translation (`/copione`)
 
 Manual only: no folder watching, nothing translated without the button.

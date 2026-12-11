@@ -12042,6 +12042,123 @@ def _script_worker():
             script_queue.task_done()
 
 
+# =============================================================================
+# /lezioni — course lessons as audio, sent to the user's own chat
+# =============================================================================
+# The MP3s are copied here by hand (made by tools/lezioni_audio.py on the Mac):
+# HAL never fetches them, it only sends the ones that are on disk.
+
+LESSONS_DIR = os.environ.get("LESSONS_DIR", "/config/lezioni")
+TG_MAX_UPLOAD_BYTES = 50 * 1000 * 1000
+_LESSON_FILE_RE = re.compile(r"^(\d+) - (.+)\.mp3$", re.IGNORECASE)
+lesson_queue = Queue()
+
+
+def find_lessons():
+    """Lesson MP3s on disk as (number, title, path), in course order."""
+    try:
+        names = os.listdir(LESSONS_DIR)
+    except OSError:
+        return []
+    lessons = []
+    for name in names:
+        match = _LESSON_FILE_RE.match(unicodedata.normalize("NFC", name))
+        if match:
+            lessons.append((int(match.group(1)), match.group(2), os.path.join(LESSONS_DIR, name)))
+    return sorted(lessons)
+
+
+def _lesson_label(number, title):
+    # Titles of one series differ only at the end, so keep both ends.
+    if len(title) > 45:
+        title = f"{title[:14].rstrip()}…{title[-30:].lstrip()}"
+    return f"▶️ {number}. {title}"
+
+
+def probe_audio_seconds(path):
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30).stdout
+        return int(float(out))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def tg_send_audio(path, title, performer):
+    """Send an MP3 as a playable track. Telegram needs the duration to offer
+    its long-audio controls (speed, resume)."""
+    boundary = "hal" + base64.b16encode(os.urandom(8)).decode()
+    fields = {"chat_id": TELEGRAM_CHAT_ID, "title": title, "performer": performer}
+    seconds = probe_audio_seconds(path)
+    if seconds:
+        fields["duration"] = seconds
+    head = "".join(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                   for k, v in fields.items())
+    head += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"lezione.mp3\"\r\n"
+             f"Content-Type: audio/mpeg\r\n\r\n")
+    try:
+        with open(path, "rb") as f:
+            body = head.encode() + f.read() + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendAudio", data=body,
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            return bool(json.loads(resp.read().decode("utf-8")).get("ok"))
+    except Exception as e:
+        log.error(f"Telegram API error (sendAudio): {type(e).__name__}")
+        return False
+
+
+def _cmd_lezioni(arg, state, excludes):
+    lessons = find_lessons()
+    if not lessons:
+        tg_send("🎧 Non ci sono lezioni da ascoltare: la cartella sul NAS è vuota.")
+        return
+    rows = [[{"text": _lesson_label(number, title), "callback_data": f"les_send:{number}"}]
+            for number, title, _ in lessons]
+    rows.append([{"text": "📥 Mandale tutte", "callback_data": "les_send:all"}])
+    tg_send(f"🎧 <b>{len(lessons)} lezioni da ascoltare</b>\nTocca quella che vuoi: te la mando qui.",
+            reply_markup={"inline_keyboard": rows})
+
+
+def handle_lesson_callback(choice, cb_id):
+    picked = [l for l in find_lessons() if choice in ("all", str(l[0]))]
+    if not picked:
+        tg_answer_callback(cb_id, "⚠️ Non c'è più: scrivi /lezioni")
+        return
+    tg_answer_callback(cb_id, "🎧 Te le mando…" if len(picked) > 1 else "🎧 Te la mando…")
+    for lesson in picked:
+        lesson_queue.put(lesson)
+
+
+def do_send_lesson(number, title, path):
+    label = html.escape(f"{number}. {title}")
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        tg_send(f"❌ Non trovo più la lezione <b>{label}</b>.")
+        return
+    if size > TG_MAX_UPLOAD_BYTES:
+        tg_send(f"❌ <b>{label}</b> supera i 50 MB che Telegram accetta da un bot.")
+        return
+    sent = tg_send_audio(path, f"{number}. {title}", "Lezioni")
+    log.info(f"lesson: number={number} bytes={size} sent={sent}")
+    if not sent:
+        tg_send(f"❌ Non riesco a mandarti <b>{label}</b>. Riprova con /lezioni.")
+
+
+def _lesson_worker():
+    """Own thread: an upload takes minutes and must not stall the polling loop."""
+    while True:
+        lesson = lesson_queue.get()
+        try:
+            do_send_lesson(*lesson)
+        except Exception as e:
+            log.error(f"  Lesson worker error: {type(e).__name__}")
+        finally:
+            lesson_queue.task_done()
+
+
 # Registry — single source of truth for /aiuto and the dispatcher.
 # `canonical` is the form shown in /aiuto. `aliases` are interchangeable.
 # `group` controls the section in /aiuto.
@@ -12079,6 +12196,9 @@ COMMANDS = [
     {"canonical": "/copione", "aliases": ["/script", "/screenplay"], "handler": _cmd_copione, "raw_arg": True,
      "group": "Scrittura", "args": "[link PDF]",
      "desc": "Traduce un copione PDF (da Drive, mandato in chat o da un link) EN↔IT con l'AI: mostra il costo prima di partire"},
+    {"canonical": "/lezioni", "aliases": ["/lessons", "/lezione"], "handler": _cmd_lezioni,
+     "group": "Ascolto", "args": "",
+     "desc": "Lezioni del corso in audio: tocca e ascolta qui"},
     {"canonical": "/ritraduci", "aliases": ["/retranslate", "/rt"], "handler": _cmd_ritraduci,
      "group": "Gestione sub", "args": "<nome>",
      "desc": "Cancella .it.srt e ritraduce dal .en.srt esistente"},
@@ -12186,8 +12306,9 @@ def _cmd_aiuto(arg, state, excludes):
     for c in COMMANDS:
         groups.setdefault(c["group"], []).append(c)
 
-    section_order = ["Cerca & scarica", "Gestione sub", "Scrittura", "Contatti film", "Stato & manutenzione"]
-    emoji = {"Cerca & scarica": "🔍", "Gestione sub": "🔄", "Scrittura": "✍️", "Contatti film": "🎬",
+    section_order = ["Cerca & scarica", "Gestione sub", "Scrittura", "Ascolto", "Contatti film",
+                     "Stato & manutenzione"]
+    emoji = {"Cerca & scarica": "🔍", "Gestione sub": "🔄", "Scrittura": "✍️", "Ascolto": "🎧", "Contatti film": "🎬",
              "Stato & manutenzione": "ℹ️"}
 
     lines = ["🤖 <b>HAL — comandi</b>"]
@@ -12511,6 +12632,10 @@ def process_callbacks(state, excludes):
             # data format: `cerca_<action>:<film_hash>[:<result_idx>]`.
             if action in ("scr_page", "scr_pick", "scr_go", "scr_cancel"):
                 handle_script_callback(action, data.partition(":")[2], cb_id, msg_id)
+                continue
+
+            if action == "les_send":
+                handle_lesson_callback(path_hash, cb_id)
                 continue
 
             if action in ("rt_go", "rt_casa", "rt_cancel"):
@@ -13996,6 +14121,7 @@ def main():
     worker = Thread(target=_queue_worker, args=(state,), daemon=True)
     worker.start()
     Thread(target=_script_worker, daemon=True).start()
+    Thread(target=_lesson_worker, daemon=True).start()
 
     # Send startup message
     tg_send("🚀 <b>HAL avviato!</b>\nDigita /help per i comandi.")
