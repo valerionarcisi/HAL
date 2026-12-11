@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for hal improvements."""
 
+import errno
 import os
 import sys
 import re
@@ -9379,15 +9380,15 @@ class TestTelegramRetry(unittest.TestCase):
             return hal.tg_request("sendMessage", {"text": "x"}, retries=2), m.call_count
 
     def test_unreachable_is_retried(self):
-        err = urllib.error.URLError(OSError(101, "Network is unreachable"))
+        err = urllib.error.URLError(OSError(errno.ENETUNREACH, "Network is unreachable"))
         self.assertEqual(self.call(err, err), ({"ok": True}, 3))
 
     def test_gives_up_after_retries(self):
-        err = urllib.error.URLError(OSError(101, "Network is unreachable"))
+        err = urllib.error.URLError(OSError(errno.ENETUNREACH, "Network is unreachable"))
         self.assertEqual(self.call(err, err, err), (None, 3))
 
     def test_reset_is_not_retried_because_it_may_have_arrived(self):
-        self.assertEqual(self.call(urllib.error.URLError(OSError(104, "reset"))), (None, 1))
+        self.assertEqual(self.call(urllib.error.URLError(OSError(errno.ECONNRESET, "reset"))), (None, 1))
 
 
 class TestCopioneCommand(_ScriptFlowFixture):
