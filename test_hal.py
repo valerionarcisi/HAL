@@ -7714,6 +7714,12 @@ class TestDriveResolver(unittest.TestCase):
         self.assertEqual([s["name"] for s in files[0]["subtitles"]], ["Tardes.it.srt"])
         self.assertEqual(files[0]["refresh"], {"kind": "drive", "id": "VID1"})
 
+    def test_drive_folder_with_only_subtitles_says_so(self):
+        with patch.object(hal, "list_drive_folder", return_value=[{"id": "s", "name": "LEGENDA | Pt-Br.srt"}]):
+            with self.assertRaises(hal.ResolverError) as ctx:
+                hal.resolve_google_drive("https://drive.google.com/drive/folders/F1")
+        self.assertIn("solo sottotitoli", hal._resolver_text(ctx.exception))
+
     def test_empty_or_private_folder(self):
         with patch.object(hal, "list_drive_folder", return_value=[]):
             with self.assertRaises(hal.ResolverError) as ctx:

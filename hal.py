@@ -6549,6 +6549,7 @@ _RESOLVER_REASONS = {
                       "Di solito si libera in qualche ora: rincollami il link più tardi.",
     "refused": "il servizio non mi dà il file.",
     "no_video": "non ci trovo file video (o la cartella non è pubblica).",
+    "only_subs": "nella cartella ci sono solo sottotitoli, il film non c'è: forse l'hanno tolto.",
     "dropbox_folder": "è una cartella Dropbox: Dropbox me la darebbe come archivio zip, che per sicurezza non apro. "
                       "Mandami il link del singolo file video.",
     "mega_folder": "è una cartella MEGA: senza un account non posso vederne i file. Mandami il link del singolo file.",
@@ -7517,6 +7518,8 @@ def resolve_google_drive(url):
             # Size and type come later, only for the file Valerio actually wants.
             out.append(_file("Google Drive", name=f["name"], refresh={"kind": "drive", "id": f["id"]},
                              subtitles=subs, ref=f"https://drive.google.com/file/d/{f['id']}/view"))
+        if not out:
+            raise ResolverError("only_subs", "Google Drive")
         return out
     return [_drive_file(drive_file_id(url))]
 
