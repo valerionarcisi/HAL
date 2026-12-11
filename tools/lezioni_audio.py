@@ -13,6 +13,7 @@ Examples:
     python3 lezioni_audio.py --solo-elenco    # list lessons, download nothing
     python3 lezioni_audio.py --lezione 4      # download a single lesson
     python3 lezioni_audio.py                  # download all missing lessons
+    python3 lezioni_audio.py --trascrizioni --cartella DIR  # save transcripts instead
 """
 
 import argparse
@@ -23,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -320,6 +322,71 @@ def download_audio(lesson, referer, out_base, audio_format):
     return redact(result.stderr) or f"yt-dlp exit code {result.returncode}"
 
 
+# --- Transcripts -----------------------------------------------------------
+
+
+def vtt_to_paragraphs(vtt, seconds_per_paragraph=60):
+    """Join short subtitle cues into paragraphs that start with a timestamp."""
+    paragraphs, words, start, last = [], [], None, None
+    for block in re.split(r"\n\s*\n", vtt.replace("\r\n", "\n")):
+        match = re.search(r"(?:(\d+):)?(\d\d):(\d\d)\.\d+ -->[^\n]*\n(.+)", block, re.DOTALL)
+        if not match:
+            continue
+        hours, minutes, seconds, text = match.groups()
+        at = int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds)
+        text = " ".join(re.sub(r"<[^>]+>", "", text).split())
+        if not text or text == last:
+            continue
+        if words and at - start >= seconds_per_paragraph and re.search(r"[.?!…]$", words[-1]):
+            paragraphs.append((start, " ".join(words)))
+            words = []
+        if not words:
+            start = at
+        words.append(text)
+        last = text
+    if words:
+        paragraphs.append((start, " ".join(words)))
+    return "\n\n".join(f"[{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}] {text}" for s, text in paragraphs)
+
+
+def fetch_subtitles(lesson, referer):
+    """Italian subtitles of the video as VTT text, or None when it has none."""
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(
+            [
+                "yt-dlp", "--ignore-config", "--quiet", "--no-warnings", "--skip-download",
+                "--referer", referer, "--write-subs", "--write-auto-subs", "--sub-langs", "it.*",
+                "--sub-format", "vtt", "-o", os.path.join(tmp, "lesson"), "--batch-file", "-",
+            ],
+            input=video_url(lesson),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        for path in sorted(glob.glob(os.path.join(tmp, "*.vtt"))):
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+    return None
+
+
+def save_transcripts(lessons, referer, folder):
+    missing = []
+    for lesson in lessons:
+        name = f"{lesson['number']:02d} - {safe_filename(lesson['title'])}"
+        path = os.path.join(folder, name + ".md")
+        if os.path.exists(path):
+            continue
+        vtt = fetch_subtitles(lesson, referer)
+        text = vtt_to_paragraphs(vtt) if vtt else ""
+        if not text:
+            missing.append(name)
+            continue
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"# {lesson['title']}\n\nTrascrizione automatica: nomi e termini possono essere sbagliati.\n\n{text}\n")
+        print(f"✔ {name}")
+    if missing:
+        print("\nSenza sottotitoli sul sito:\n  " + "\n  ".join(missing))
+
+
 def lesson_status(lesson):
     if lesson["done"]:
         return "fatta"
@@ -333,6 +400,7 @@ def main():
     ap.add_argument("--formato", default="mp3", choices=["mp3", "m4a", "opus"], help="formato audio")
     ap.add_argument("--solo-elenco", action="store_true", help="mostra le lezioni trovate senza scaricare")
     ap.add_argument("--anche-fatte", action="store_true", help="scarica anche le lezioni segnate come fatte")
+    ap.add_argument("--trascrizioni", action="store_true", help="salva le trascrizioni (anche delle lezioni fatte), senza audio")
     ap.add_argument("--lezione", type=int, help="scarica solo la lezione con questo numero")
     args = ap.parse_args()
 
@@ -363,6 +431,10 @@ def main():
         return
 
     os.makedirs(args.cartella, exist_ok=True)
+    if args.trascrizioni:
+        with_video = [l for l in lessons if l["vimeo_id"] and args.lezione in (None, l["number"])]
+        save_transcripts(with_video, origin + "/", args.cartella)
+        return
     failed = []
     for lesson in todo:
         name = f"{lesson['number']:02d} - {safe_filename(lesson['title'])}"

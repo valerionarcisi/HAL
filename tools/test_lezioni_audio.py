@@ -126,5 +126,22 @@ class TestLessons(unittest.TestCase):
             la.find_site_config("nothing here")
 
 
+class TestTranscript(unittest.TestCase):
+    def test_cues_become_timestamped_paragraphs(self):
+        vtt = (
+            "WEBVTT\n\n1\n00:00:01.000 --> 00:00:03.000\nCiao a <i>tutti</i>.\n\n"
+            "2\n00:00:03.000 --> 00:00:04.000\nOggi\nparliamo.\n\n"
+            "3\n01:02:03.500 --> 01:02:05.000\nSeconda parte.\n"
+        )
+        self.assertEqual(la.vtt_to_paragraphs(vtt), "[0:00:01] Ciao a tutti. Oggi parliamo.\n\n[1:02:03] Seconda parte.")
+
+    def test_repeated_cue_appears_once(self):
+        vtt = "00:01.000 --> 00:02.000\nEcco.\n\n00:02.000 --> 00:03.000\nEcco.\n"
+        self.assertEqual(la.vtt_to_paragraphs(vtt), "[0:00:01] Ecco.")
+
+    def test_empty(self):
+        self.assertEqual(la.vtt_to_paragraphs("WEBVTT\n"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
