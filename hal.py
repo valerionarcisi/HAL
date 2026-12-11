@@ -12199,11 +12199,39 @@ def find_lessons():
     return sorted(lessons)
 
 
-def _lesson_label(number, title):
+def _lessons_done_file():
+    # Next to the MP3s, not in state.json: only the main thread (button taps) writes it.
+    return os.path.join(LESSONS_DIR, ".fatte.json")
+
+
+def load_done_lessons():
+    try:
+        with open(_lessons_done_file()) as f:
+            return {int(n) for n in json.load(f)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def set_lesson_done(number, done):
+    numbers = load_done_lessons()
+    numbers.add(number) if done else numbers.discard(number)
+    tmp = _lessons_done_file() + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(sorted(numbers), f)
+    os.replace(tmp, _lessons_done_file())
+
+
+def _lesson_label(number, title, done=False):
     # Titles of one series differ only at the end, so keep both ends.
     if len(title) > 45:
         title = f"{title[:14].rstrip()}…{title[-30:].lstrip()}"
-    return f"▶️ {number}. {title}"
+    return f"{'✅' if done else '▶️'} {number}. {title}"
+
+
+def _lesson_done_markup(number, done):
+    button = ({"text": "↩️ Segna da fare", "callback_data": f"les_undo:{number}"} if done
+              else {"text": "✅ Segna come fatta", "callback_data": f"les_done:{number}"})
+    return {"inline_keyboard": [[button]]}
 
 
 def probe_audio_seconds(path):
@@ -12216,11 +12244,13 @@ def probe_audio_seconds(path):
         return None
 
 
-def tg_send_audio(path, title, performer):
+def tg_send_audio(path, title, performer, reply_markup=None):
     """Send an MP3 as a playable track. Telegram needs the duration to offer
     its long-audio controls (speed, resume)."""
     boundary = "hal" + base64.b16encode(os.urandom(8)).decode()
     fields = {"chat_id": TELEGRAM_CHAT_ID, "title": title, "performer": performer}
+    if reply_markup:
+        fields["reply_markup"] = json.dumps(reply_markup)
     seconds = probe_audio_seconds(path)
     if seconds:
         fields["duration"] = seconds
@@ -12245,15 +12275,40 @@ def _cmd_lezioni(arg, state, excludes):
     if not lessons:
         tg_send("🎧 Non ci sono lezioni da ascoltare: la cartella sul NAS è vuota.")
         return
-    rows = [[{"text": _lesson_label(number, title), "callback_data": f"les_send:{number}"}]
-            for number, title, _ in lessons]
-    rows.append([{"text": "📥 Mandale tutte", "callback_data": "les_send:all"}])
-    tg_send(f"🎧 <b>{len(lessons)} lezioni da ascoltare</b>\nTocca quella che vuoi: te la mando qui.",
-            reply_markup={"inline_keyboard": rows})
+    done = load_done_lessons()
+    show_all = arg.strip() in ("tutte", "all")
+    shown = [l for l in lessons if show_all or l[0] not in done]
+    if not shown:
+        tg_send("🎉 Hai finito tutte le lezioni.\nPer riascoltarne una scrivi <code>/lezioni tutte</code>.")
+        return
+    rows = [[{"text": _lesson_label(number, title, number in done), "callback_data": f"les_send:{number}"}]
+            for number, title, _ in shown]
+    rows.append([{"text": "📥 Mandale tutte", "callback_data": "les_send:every" if show_all else "les_send:todo"}])
+    if show_all:
+        header = f"🎧 <b>Tutte le lezioni</b>: {len(done & {l[0] for l in lessons})} fatte su {len(lessons)}."
+    else:
+        header = f"🎧 <b>{len(shown)} lezioni da ascoltare</b>"
+        if done:
+            header += f" ({len(lessons) - len(shown)} già fatte: <code>/lezioni tutte</code> per rivederle)"
+    tg_send(f"{header}\nTocca quella che vuoi: te la mando qui.", reply_markup={"inline_keyboard": rows})
 
 
-def handle_lesson_callback(choice, cb_id):
-    picked = [l for l in find_lessons() if choice in ("all", str(l[0]))]
+def handle_lesson_callback(action, choice, cb_id, msg_id=None):
+    lessons = find_lessons()
+    if action in ("les_done", "les_undo"):
+        if not any(str(l[0]) == choice for l in lessons):
+            tg_answer_callback(cb_id, "⚠️ Non c'è più: scrivi /lezioni")
+            return
+        done = action == "les_done"
+        set_lesson_done(int(choice), done)
+        tg_answer_callback(cb_id, "✅ Segnata come fatta" if done else "↩️ Di nuovo da fare")
+        if msg_id:
+            tg_request("editMessageReplyMarkup", {"chat_id": TELEGRAM_CHAT_ID, "message_id": msg_id,
+                                                  "reply_markup": _lesson_done_markup(int(choice), done)})
+        return
+    done = load_done_lessons()
+    picked = [l for l in lessons if choice == "every" or (choice in ("all", "todo") and l[0] not in done)
+              or choice == str(l[0])]
     if not picked:
         tg_answer_callback(cb_id, "⚠️ Non c'è più: scrivi /lezioni")
         return
@@ -12272,7 +12327,8 @@ def do_send_lesson(number, title, path):
     if size > TG_MAX_UPLOAD_BYTES:
         tg_send(f"❌ <b>{label}</b> supera i 50 MB che Telegram accetta da un bot.")
         return
-    sent = tg_send_audio(path, f"{number}. {title}", "Lezioni")
+    markup = _lesson_done_markup(number, number in load_done_lessons())
+    sent = tg_send_audio(path, f"{number}. {title}", "Lezioni", reply_markup=markup)
     log.info(f"lesson: number={number} bytes={size} sent={sent}")
     if not sent:
         tg_send(f"❌ Non riesco a mandarti <b>{label}</b>. Riprova con /lezioni.")
@@ -12328,8 +12384,8 @@ COMMANDS = [
      "group": "Scrittura", "args": "[link PDF]",
      "desc": "Traduce un copione PDF (da Drive, mandato in chat o da un link) EN↔IT con l'AI: mostra il costo prima di partire"},
     {"canonical": "/lezioni", "aliases": ["/lessons", "/lezione"], "handler": _cmd_lezioni,
-     "group": "Ascolto", "args": "",
-     "desc": "Lezioni del corso in audio: tocca e ascolta qui"},
+     "group": "Ascolto", "args": "[tutte]",
+     "desc": "Lezioni del corso in audio da ascoltare qui; ognuna ha «✅ Segna come fatta». Con «tutte» anche quelle fatte"},
     {"canonical": "/ritraduci", "aliases": ["/retranslate", "/rt"], "handler": _cmd_ritraduci,
      "group": "Gestione sub", "args": "<nome>",
      "desc": "Cancella .it.srt e ritraduce dal .en.srt esistente"},
@@ -12765,8 +12821,8 @@ def process_callbacks(state, excludes):
                 handle_script_callback(action, data.partition(":")[2], cb_id, msg_id)
                 continue
 
-            if action == "les_send":
-                handle_lesson_callback(path_hash, cb_id)
+            if action in ("les_send", "les_done", "les_undo"):
+                handle_lesson_callback(action, path_hash, cb_id, msg_id)
                 continue
 
             if action in ("rt_go", "rt_casa", "rt_cancel"):

@@ -143,7 +143,7 @@ Safety: HAL only opens public http(s) addresses (never the home network or NAS c
 If the film is unclear or several films fit, HAL asks with buttons and downloads nothing until you pick. You can add the title after the link to help it: `https://… Il sorpasso 1962`.
 
 ### Course lessons (`/lezioni`)
-`/lezioni` (aliases `/lessons`, `/lezione`) lists the lesson MP3s in `LESSONS_DIR` (default `/config/lezioni`, i.e. `hal/lezioni` on the host) and sends the one you tap, or all of them, to your chat. Play it with the screen off; Telegram's player has the speed control. The MP3s are made on the Mac by `tools/lezioni_audio.py` and copied there by hand; files over 50 MB are refused (Telegram's limit for bots).
+`/lezioni` (aliases `/lessons`, `/lezione`) lists the lesson MP3s in `LESSONS_DIR` (default `/config/lezioni`, i.e. `hal/lezioni` on the host) and sends the one you tap, or all of them, to your chat. Each audio has «✅ Segna come fatta»: done lessons leave the list (`/lezioni tutte` shows them again, ticked, and «↩️ Segna da fare» undoes it). The ticks live only in HAL, in `LESSONS_DIR/.fatte.json`, not on the course site. Play it with the screen off; Telegram's player has the speed control. The MP3s are made on the Mac by `tools/lezioni_audio.py` and copied there by hand; files over 50 MB are refused (Telegram's limit for bots).
 
 ### Scripts (`/copione`)
 `/copione` (aliases `/script`, `/screenplay`) translates a screenplay PDF, only when you ask:

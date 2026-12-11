@@ -9709,7 +9709,7 @@ class TestLessons(unittest.TestCase):
         with patch.object(hal, "tg_send") as send:
             hal.dispatch_command("/lezioni", {}, set())
         rows = send.call_args.kwargs["reply_markup"]["inline_keyboard"]
-        self.assertEqual([r[0]["callback_data"] for r in rows], ["les_send:4", "les_send:13", "les_send:all"])
+        self.assertEqual([r[0]["callback_data"] for r in rows], ["les_send:4", "les_send:13", "les_send:todo"])
 
     def test_missing_folder(self):
         with patch.object(hal, "LESSONS_DIR", "/nonexistent"), patch.object(hal, "tg_send") as send:
@@ -9724,14 +9724,14 @@ class TestLessons(unittest.TestCase):
 
     def test_tap_queues_one_or_all(self):
         with patch.object(hal, "tg_answer_callback"):
-            hal.handle_lesson_callback("13", "cb")
+            hal.handle_lesson_callback("les_send", "13", "cb")
             self.assertEqual(hal.lesson_queue.get_nowait()[0], 13)
-            hal.handle_lesson_callback("all", "cb")
+            hal.handle_lesson_callback("les_send", "all", "cb")
         self.assertEqual([hal.lesson_queue.get_nowait()[0] for _ in range(2)], [4, 13])
 
     def test_unknown_tap_queues_nothing(self):
         with patch.object(hal, "tg_answer_callback") as answer:
-            hal.handle_lesson_callback("../state.json", "cb")
+            hal.handle_lesson_callback("les_send", "../state.json", "cb")
         self.assertIn("/lezioni", answer.call_args.args[1])
         self.assertTrue(hal.lesson_queue.empty())
 
@@ -9744,6 +9744,7 @@ class TestLessons(unittest.TestCase):
             self.assertTrue(hal.tg_send_audio(path, title, "Lezioni"))
         body = urlopen.call_args.args[0].data
         self.assertIn(b'name="duration"\r\n\r\n5100\r\n', body)
+        self.assertNotIn(b'name="reply_markup"', body)
         self.assertIn(b"MP3DATA\r\n--", body)
 
     def test_upload_error_hides_the_bot_token(self):
@@ -9753,6 +9754,75 @@ class TestLessons(unittest.TestCase):
              patch.object(hal.log, "error") as logged:
             self.assertFalse(hal.tg_send_audio(hal.find_lessons()[0][2], "t", "p"))
         self.assertNotIn("SECRET", logged.call_args.args[0])
+
+    def buttons(self, arg=""):
+        with patch.object(hal, "tg_send") as send:
+            hal.dispatch_command(f"/lezioni {arg}".strip(), {}, set())
+        markup = send.call_args.kwargs.get("reply_markup")
+        rows = markup["inline_keyboard"] if markup else []
+        return send.call_args.args[0], [r[0]["text"].split(".")[0] for r in rows], [r[0]["callback_data"] for r in rows]
+
+    def tap(self, action, number, msg_id=77):
+        with patch.object(hal, "tg_answer_callback") as answer, patch.object(hal, "tg_request") as request:
+            hal.handle_lesson_callback(action, number, "cb", msg_id)
+        return answer.call_args.args[1], request
+
+    def test_marking_done_hides_the_lesson_and_flips_the_button(self):
+        text, request = self.tap("les_done", "4")
+        self.assertIn("fatta", text)
+        self.assertEqual(hal.load_done_lessons(), {4})
+        method, payload = request.call_args.args
+        self.assertEqual((method, payload["message_id"]), ("editMessageReplyMarkup", 77))
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "les_undo:4")
+        text, _, datas = self.buttons()
+        self.assertEqual(datas, ["les_send:13", "les_send:todo"])
+        self.assertIn("1 già fatte", text)
+
+    def test_all_lists_done_ones_with_a_tick(self):
+        self.tap("les_done", "4")
+        text, labels, datas = self.buttons("tutte")
+        self.assertEqual(labels[:2], ["✅ 4", "▶️ 13"])
+        self.assertEqual(datas[-1], "les_send:every")
+        self.assertIn("1 fatte su 2", text)
+
+    def test_send_all_skips_done_unless_every(self):
+        self.tap("les_done", "4")
+        with patch.object(hal, "tg_answer_callback"):
+            hal.handle_lesson_callback("les_send", "todo", "cb")
+            self.assertEqual(hal.lesson_queue.get_nowait()[0], 13)
+            self.assertTrue(hal.lesson_queue.empty())
+            hal.handle_lesson_callback("les_send", "every", "cb")
+        self.assertEqual([hal.lesson_queue.get_nowait()[0] for _ in range(2)], [4, 13])
+
+    def test_undo(self):
+        self.tap("les_done", "4")
+        self.tap("les_undo", "4")
+        self.assertEqual(hal.load_done_lessons(), set())
+
+    def test_all_done(self):
+        self.tap("les_done", "4")
+        self.tap("les_done", "13")
+        text, labels, _ = self.buttons()
+        self.assertIn("finito tutte", text)
+        self.assertEqual(labels, [])
+
+    def test_done_on_unknown_lesson_writes_nothing(self):
+        text, request = self.tap("les_done", "99")
+        self.assertIn("/lezioni", text)
+        request.assert_not_called()
+        self.assertFalse(os.path.exists(hal._lessons_done_file()))
+
+    def test_corrupt_done_file_counts_as_none(self):
+        with open(hal._lessons_done_file(), "w") as f:
+            f.write("{oops")
+        self.assertEqual(hal.load_done_lessons(), set())
+
+    def test_sent_audio_carries_the_done_button(self):
+        self.tap("les_done", "13")
+        with patch.object(hal, "tg_send_audio", return_value=True) as audio:
+            hal.do_send_lesson(*hal.find_lessons()[1])
+        self.assertEqual(audio.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+                         "les_undo:13")
 
     def test_too_big_is_not_sent(self):
         with patch.object(hal, "TG_MAX_UPLOAD_BYTES", 3), patch.object(hal, "tg_send") as send, \

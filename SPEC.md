@@ -288,6 +288,7 @@ Install: `remux_to_mkv` if not MKV (no re-encode), `install_to_library(..., fold
 ### Course lessons (`/lezioni`)
 - Lists `NN - title.mp3` files in `LESSONS_DIR` (default `/config/lezioni`); other names are ignored, so a partial download never shows up.
 - Callback `les_send:<number|all>` is matched against the listing (never used as a path) and queued on `lesson_queue`; `_lesson_worker` uploads with `sendAudio`, one at a time, with the duration from `ffprobe`. Limit 50 MB (Bot API).
+- Done lessons: `les_done:<n>` / `les_undo:<n>` (button under each sent audio, swapped in place with `editMessageReplyMarkup`) write `LESSONS_DIR/.fatte.json`, from the main thread only. `/lezioni` hides them; `/lezioni tutte` lists everything with ✅; «Mandale tutte» is `les_send:todo` or `les_send:every` accordingly. Not synced with the course site.
 - HAL never downloads lessons: `tools/lezioni_audio.py` does, on the Mac.
 
 ### Script translation (`/copione`)
