@@ -22,3 +22,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 secrets/
+
+# Course audio and transcripts (personal use only)
+lezioni/
