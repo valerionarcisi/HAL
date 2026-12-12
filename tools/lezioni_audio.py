@@ -14,6 +14,8 @@ Examples:
     python3 lezioni_audio.py --lezione 4      # download a single lesson
     python3 lezioni_audio.py                  # download all missing lessons
     python3 lezioni_audio.py --trascrizioni --cartella DIR  # save transcripts instead
+    python3 lezioni_audio.py --sincronizza --cartella AUDIO --trascrizioni-in DIR \
+        --nas HOST:DIR --whisper-modello MODEL --apri-chrome   # what the nightly job runs
 """
 
 import argparse
@@ -21,6 +23,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -371,23 +374,174 @@ def fetch_subtitles(lesson, referer):
     return None
 
 
+def lesson_name(lesson):
+    return f"{lesson['number']:02d} - {safe_filename(lesson['title'])}"
+
+
+def find_numbered(folder, number, ext):
+    """The lesson's file in folder, matched by number so a retitled lesson is not fetched twice."""
+    for path in sorted(glob.glob(os.path.join(glob.escape(folder), f"{number:02d} - *.{ext}"))):
+        if not path.endswith((f".temp.{ext}", f".part.{ext}")):
+            return path
+    return None
+
+
+def write_transcript(path, title, text):
+    with open(path + ".part", "w", encoding="utf-8") as f:
+        f.write(f"# {title}\n\nTrascrizione automatica: nomi e termini possono essere sbagliati.\n\n{text}\n")
+    os.replace(path + ".part", path)
+
+
+def whisper_vtt(audio_path, model, language="it"):
+    """Transcribe locally with whisper.cpp; None when it fails."""
+    with tempfile.TemporaryDirectory() as tmp:
+        wav, base = os.path.join(tmp, "audio.wav"), os.path.join(tmp, "audio")
+        steps = [
+            ["ffmpeg", "-v", "error", "-i", audio_path, "-ac", "1", "-ar", "16000", wav],
+            ["nice", "-n", "10", "whisper-cli", "-m", model, "-l", language, "-np", "-mc", "0", "-ovtt", "-of", base, wav],
+        ]
+        for step in steps:
+            if subprocess.run(step, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                return None
+        try:
+            with open(base + ".vtt", encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return None
+
+
 def save_transcripts(lessons, referer, folder):
     missing = []
     for lesson in lessons:
-        name = f"{lesson['number']:02d} - {safe_filename(lesson['title'])}"
-        path = os.path.join(folder, name + ".md")
-        if os.path.exists(path):
+        name = lesson_name(lesson)
+        if find_numbered(folder, lesson["number"], "md"):
             continue
         vtt = fetch_subtitles(lesson, referer)
         text = vtt_to_paragraphs(vtt) if vtt else ""
         if not text:
             missing.append(name)
             continue
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(f"# {lesson['title']}\n\nTrascrizione automatica: nomi e termini possono essere sbagliati.\n\n{text}\n")
+        write_transcript(os.path.join(folder, name + ".md"), lesson["title"], text)
         print(f"✔ {name}")
     if missing:
         print("\nSenza sottotitoli sul sito:\n  " + "\n  ".join(missing))
+
+
+# --- Nightly sync ----------------------------------------------------------
+
+
+def ssh(host, command, data=None):
+    return subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, command],
+        input=data, stdin=None if data is not None else subprocess.DEVNULL,
+        capture_output=True, timeout=1800,
+    )
+
+
+def push_to_nas(local, target):
+    """Copy a file into HOST:DIR unless the same size is already there; atomic on the NAS side."""
+    host, folder = target.split(":", 1)
+    remote, incoming = f"{folder}/{shlex.quote(os.path.basename(local))}", f"{folder}/.incoming"
+    size = os.path.getsize(local)
+    if ssh(host, f"stat -c %s {remote} 2>/dev/null").stdout.decode().strip() == str(size):
+        return False
+    with open(local, "rb") as f:
+        result = ssh(host, f'cat > {incoming} && [ "$(stat -c %s {incoming})" = {size} ] && mv {incoming} {remote}', f.read())
+    if result.returncode:
+        raise OSError(f"copia sul NAS non riuscita (exit {result.returncode})")
+    return True
+
+
+def write_site_done(numbers, target):
+    """HAL hides these lessons: they are ticked on the course site."""
+    host, folder = target.split(":", 1)
+    data = json.dumps(sorted(numbers)).encode()
+    if ssh(host, f"cat > {folder}/.fatte-sito.json.tmp && mv {folder}/.fatte-sito.json.tmp {folder}/.fatte-sito.json", data).returncode:
+        raise OSError("non riesco ad aggiornare le lezioni fatte sul NAS")
+
+
+def notify(message):
+    subprocess.run(
+        ["osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "Lezioni del corso"',
+         "-e", "end run", message],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def sync_lesson(lesson, referer, audio_dir, transcript_dir, nas, model):
+    """Bring one lesson up to date; return what changed, for the final notice."""
+    name, changes = lesson_name(lesson), []
+    audio = find_numbered(audio_dir, lesson["number"], "mp3")
+    if not lesson["done"] and not audio:
+        error = download_audio(lesson, referer, os.path.join(audio_dir, name), "mp3")
+        if error:
+            raise OSError(f"audio non scaricato: {error}")
+        audio = find_numbered(audio_dir, lesson["number"], "mp3")
+        changes.append("audio")
+    if not find_numbered(transcript_dir, lesson["number"], "md"):
+        vtt = fetch_subtitles(lesson, referer)
+        if not vtt and model:
+            with tempfile.TemporaryDirectory() as tmp:
+                source = audio
+                if not source:
+                    error = download_audio(lesson, referer, os.path.join(tmp, "lesson"), "mp3")
+                    if error:
+                        raise OSError(f"audio per la trascrizione non scaricato: {error}")
+                    source = os.path.join(tmp, "lesson.mp3")
+                vtt = whisper_vtt(source, model)
+        text = vtt_to_paragraphs(vtt) if vtt else ""
+        if not text:
+            raise OSError("trascrizione non riuscita")
+        write_transcript(os.path.join(transcript_dir, name + ".md"), lesson["title"], text)
+        changes.append("trascrizione")
+    if nas and audio and not lesson["done"] and push_to_nas(audio, nas):
+        changes.append("HAL")
+    return changes
+
+
+def sync(lessons, referer, args):
+    os.makedirs(args.cartella, exist_ok=True)
+    os.makedirs(args.trascrizioni_in, exist_ok=True)
+    new, failed = [], []
+    for lesson in (l for l in lessons if l["vimeo_id"]):
+        try:
+            changes = sync_lesson(lesson, referer, args.cartella, args.trascrizioni_in, args.nas, args.whisper_modello)
+        except (OSError, subprocess.SubprocessError) as e:
+            failed.append(lesson["number"])
+            print(f"✘ {lesson_name(lesson)}: {redact(str(e))}", flush=True)
+            if re.search(r"\bDRM\b", str(e)):
+                break
+            continue
+        if changes:
+            new.append(lesson)
+            print(f"✔ {lesson_name(lesson)}: {', '.join(changes)}", flush=True)
+    if args.nas:
+        try:
+            write_site_done({l["number"] for l in lessons if l["done"]}, args.nas)
+        except (OSError, subprocess.SubprocessError) as e:
+            failed.append(0)
+            print(f"✘ {e}")
+    if new:
+        titles = "; ".join(f"{l['number']}. {l['title']}" for l in new[:3])
+        notify(f"Aggiornate {len(new)} lezioni: {titles}")
+    if failed:
+        notify("Qualcosa non è andato: guarda il log in ~/Library/Logs/lezioni-corso.log")
+        sys.exit(1)
+    print(f"{time.strftime('%Y-%m-%d %H:%M')} sincronizzazione finita: {len(new)} lezioni aggiornate")
+
+
+def load_session_opening_chrome(course_url, origin, storage_key):
+    """An expired login comes back by itself once the course page runs in Chrome."""
+    try:
+        return load_session(origin, storage_key)
+    except SystemExit:
+        subprocess.run(["open", "-g", "-a", "Google Chrome", course_url])
+        time.sleep(90)
+        try:
+            return load_session(origin, storage_key)
+        except SystemExit:
+            notify("Non riesco a entrare nel sito del corso: aprilo in Chrome e fai il login.")
+            raise
 
 
 def lesson_status(lesson):
@@ -405,7 +559,15 @@ def main():
     ap.add_argument("--anche-fatte", action="store_true", help="scarica anche le lezioni segnate come fatte")
     ap.add_argument("--trascrizioni", action="store_true", help="salva le trascrizioni (anche delle lezioni fatte), senza audio")
     ap.add_argument("--lezione", type=int, help="scarica solo la lezione con questo numero")
+    ap.add_argument("--sincronizza", action="store_true",
+                    help="trascrizioni di tutte le lezioni, audio solo di quelle da fare, e copia su HAL")
+    ap.add_argument("--trascrizioni-in", help="cartella delle trascrizioni per --sincronizza")
+    ap.add_argument("--nas", help="HOST:CARTELLA dove HAL legge gli audio, per --sincronizza")
+    ap.add_argument("--whisper-modello", help="modello whisper.cpp per le lezioni senza sottotitoli")
+    ap.add_argument("--apri-chrome", action="store_true", help="se l'accesso è scaduto, apri il corso in Chrome e riprova")
     args = ap.parse_args()
+    if args.sincronizza and not args.trascrizioni_in:
+        ap.error("--sincronizza vuole --trascrizioni-in")
 
     if not args.solo_elenco:
         for tool in ("yt-dlp", "ffmpeg"):
@@ -419,8 +581,14 @@ def main():
     origin = f"{parsed.scheme}://{parsed.netloc}"
 
     config = load_site_config(args.url)
-    session = load_session(origin, config["storage_key"])
+    if args.apri_chrome:
+        session = load_session_opening_chrome(args.url, origin, config["storage_key"])
+    else:
+        session = load_session(origin, config["storage_key"])
     lessons = load_lessons(config, session, slug)
+    if args.sincronizza:
+        sync(lessons, origin + "/", args)
+        return
 
     todo = [l for l in lessons if l["vimeo_id"] and (args.anche_fatte or not l["done"])]
     if args.lezione is not None:

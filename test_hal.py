@@ -9812,6 +9812,18 @@ class TestLessons(unittest.TestCase):
         request.assert_not_called()
         self.assertFalse(os.path.exists(hal._lessons_done_file()))
 
+    def test_lessons_done_on_the_site_are_hidden_too(self):
+        with open(os.path.join(hal.LESSONS_DIR, ".fatte-sito.json"), "w") as f:
+            json.dump([13], f)
+        self.tap("les_done", "4")
+        self.assertEqual(hal.load_done_lessons(), {4, 13})
+        text, _, _ = self.buttons()
+        self.assertIn("finito tutte", text)
+        text, request = self.tap("les_undo", "13")
+        self.assertIn("sito", text)
+        request.assert_not_called()
+        self.assertEqual(hal.load_done_lessons(), {4, 13})
+
     def test_corrupt_done_file_counts_as_none(self):
         with open(hal._lessons_done_file(), "w") as f:
             f.write("{oops")

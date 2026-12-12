@@ -12204,16 +12204,25 @@ def _lessons_done_file():
     return os.path.join(LESSONS_DIR, ".fatte.json")
 
 
-def load_done_lessons():
+def _read_lesson_numbers(path):
     try:
-        with open(_lessons_done_file()) as f:
+        with open(path) as f:
             return {int(n) for n in json.load(f)}
     except (OSError, ValueError, TypeError):
         return set()
 
 
+def load_site_done_lessons():
+    # Written by the Mac's nightly sync (tools/lezioni_audio.py): lessons ticked on the course site.
+    return _read_lesson_numbers(os.path.join(LESSONS_DIR, ".fatte-sito.json"))
+
+
+def load_done_lessons():
+    return _read_lesson_numbers(_lessons_done_file()) | load_site_done_lessons()
+
+
 def set_lesson_done(number, done):
-    numbers = load_done_lessons()
+    numbers = _read_lesson_numbers(_lessons_done_file())
     numbers.add(number) if done else numbers.discard(number)
     tmp = _lessons_done_file() + ".tmp"
     with open(tmp, "w") as f:
@@ -12300,6 +12309,9 @@ def handle_lesson_callback(action, choice, cb_id, msg_id=None):
             tg_answer_callback(cb_id, "⚠️ Non c'è più: scrivi /lezioni")
             return
         done = action == "les_done"
+        if not done and int(choice) in load_site_done_lessons():
+            tg_answer_callback(cb_id, "È segnata come fatta sul sito: toglila da lì")
+            return
         set_lesson_done(int(choice), done)
         tg_answer_callback(cb_id, "✅ Segnata come fatta" if done else "↩️ Di nuovo da fare")
         if msg_id:

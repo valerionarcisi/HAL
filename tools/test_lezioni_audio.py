@@ -4,6 +4,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lezioni_audio as la
@@ -146,6 +147,110 @@ class TestTranscript(unittest.TestCase):
 
     def test_empty(self):
         self.assertEqual(la.vtt_to_paragraphs("WEBVTT\n"), "")
+
+
+
+class TestSync(unittest.TestCase):
+    VTT = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nCiao a tutti.\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.audio = os.path.join(self.tmp.name, "audio")
+        self.text = os.path.join(self.tmp.name, "testo")
+        os.makedirs(self.audio)
+        os.makedirs(self.text)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def lesson(self, number=23, done=False):
+        return {"number": number, "title": "Lezione 16: Il finale", "done": done, "vimeo_id": "1", "vimeo_hash": "h"}
+
+    def fake_download(self, lesson, referer, out_base, fmt):
+        open(f"{out_base}.{fmt}", "wb").write(b"mp3")
+        return None
+
+    def run_sync(self, lesson, subtitles=VTT, whisper=None, nas="nas:lezioni", pushed=True):
+        with mock.patch.object(la, "download_audio", side_effect=self.fake_download) as download, \
+                mock.patch.object(la, "fetch_subtitles", return_value=subtitles), \
+                mock.patch.object(la, "whisper_vtt", return_value=whisper) as transcribe, \
+                mock.patch.object(la, "push_to_nas", return_value=pushed) as push:
+            changes = la.sync_lesson(lesson, "https://example.test/", self.audio, self.text, nas, "model.bin")
+        return changes, download, transcribe, push
+
+    def test_new_lesson_gets_audio_transcript_and_hal(self):
+        changes, _, _, push = self.run_sync(self.lesson())
+        self.assertEqual(changes, ["audio", "trascrizione", "HAL"])
+        self.assertTrue(la.find_numbered(self.audio, 23, "mp3"))
+        with open(la.find_numbered(self.text, 23, "md"), encoding="utf-8") as f:
+            self.assertIn("[0:00:01] Ciao a tutti.", f.read())
+        self.assertEqual(push.call_args.args[1], "nas:lezioni")
+
+    def test_done_lesson_only_gets_transcript(self):
+        changes, download, _, push = self.run_sync(self.lesson(done=True))
+        self.assertEqual(changes, ["trascrizione"])
+        download.assert_not_called()
+        push.assert_not_called()
+        self.assertEqual(os.listdir(self.audio), [])
+
+    def test_done_lesson_without_subtitles_uses_whisper_on_a_temporary_audio(self):
+        changes, download, transcribe, _ = self.run_sync(self.lesson(done=True), subtitles=None, whisper=self.VTT)
+        self.assertEqual(changes, ["trascrizione"])
+        self.assertTrue(download.called)
+        self.assertEqual(os.listdir(self.audio), [])
+
+    def test_up_to_date_lesson_changes_nothing(self):
+        self.run_sync(self.lesson())
+        changes, download, _, _ = self.run_sync(self.lesson(), pushed=False)
+        self.assertEqual(changes, [])
+        download.assert_not_called()
+
+    def test_retitled_lesson_is_matched_by_number(self):
+        open(os.path.join(self.text, "23 - Vecchio titolo.md"), "w").write("x")
+        changes, _, _, _ = self.run_sync(self.lesson(done=True))
+        self.assertEqual(changes, [])
+
+    def test_no_transcript_raises_and_writes_nothing(self):
+        with self.assertRaises(OSError):
+            self.run_sync(self.lesson(done=True), subtitles=None, whisper=None)
+        self.assertEqual(os.listdir(self.text), [])
+
+    def test_temporary_files_are_not_lessons(self):
+        open(os.path.join(self.audio, "23 - x.temp.mp3"), "w").write("x")
+        self.assertIsNone(la.find_numbered(self.audio, 23, "mp3"))
+
+    def test_push_skips_same_size_and_quotes_names(self):
+        path = os.path.join(self.audio, "07 - L'eroe (1).mp3")
+        open(path, "wb").write(b"abc")
+        calls = []
+
+        def fake_ssh(host, command, data=None):
+            calls.append(command)
+            return mock.Mock(stdout=b"3\n" if len(calls) == 1 and self.same else b"", returncode=0)
+
+        with mock.patch.object(la, "ssh", side_effect=fake_ssh):
+            self.same = True
+            self.assertFalse(la.push_to_nas(path, "nas:lezioni"))
+            calls.clear()
+            self.same = False
+            self.assertTrue(la.push_to_nas(path, "nas:lezioni"))
+        self.assertIn("lezioni/'07 - L'\"'\"'eroe (1).mp3'", calls[1])
+
+    def test_sync_reports_site_done_lessons_to_hal(self):
+        args = mock.Mock(cartella=self.audio, trascrizioni_in=self.text, nas="nas:lezioni", whisper_modello=None)
+        lessons = [self.lesson(1, done=True), self.lesson(2), dict(self.lesson(3, done=True), vimeo_id=None)]
+        with mock.patch.object(la, "sync_lesson", return_value=[]), \
+                mock.patch.object(la, "write_site_done") as done, mock.patch.object(la, "notify") as notice:
+            la.sync(lessons, "https://example.test/", args)
+        self.assertEqual(done.call_args.args[0], {1, 3})
+        notice.assert_not_called()
+
+    def test_sync_failure_notifies_and_exits(self):
+        args = mock.Mock(cartella=self.audio, trascrizioni_in=self.text, nas=None, whisper_modello=None)
+        with mock.patch.object(la, "sync_lesson", side_effect=OSError("boom https://x.test/secret")), \
+                mock.patch.object(la, "notify") as notice, self.assertRaises(SystemExit):
+            la.sync([self.lesson()], "https://example.test/", args)
+        self.assertIn("log", notice.call_args.args[0])
 
 
 if __name__ == "__main__":
