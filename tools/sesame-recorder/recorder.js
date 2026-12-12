@@ -4,14 +4,43 @@
 (() => {
   "use strict";
   const MIN_SECONDS = 20;
-  const log = (...args) => console.debug("[sesame-recorder]", ...args);
+  // Last steps kept in localStorage (no audio, no text): lets a failed recording be diagnosed afterwards.
+  const log = (...args) => {
+    const line = `${new Date().toISOString()} ${args.join(" ")}`;
+    console.info("[sesame-recorder]", line);
+    try {
+      const lines = JSON.parse(localStorage.getItem("sesameRecorderLog") || "[]").slice(-49);
+      lines.push(line);
+      localStorage.setItem("sesameRecorderLog", JSON.stringify(lines));
+    } catch (e) { /* storage full or blocked: logging is best effort */ }
+  };
+  let badge = null;
+  const showBadge = (text, color) => {
+    if (!document.body) return;
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.style.cssText = "position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;" +
+        "padding:4px 10px;border-radius:12px;font:600 12px system-ui;color:#fff;pointer-events:none";
+      document.body.appendChild(badge);
+    }
+    badge.textContent = text;
+    badge.style.background = color;
+    badge.style.display = text ? "block" : "none";
+  };
+  log("loaded in", location.href.split("?")[0], window === window.top ? "top" : "frame");
   let micStream = null;
   let voice = "sesame";
+  // The call screen names only the voice you are talking to; the home page names both.
+  const voiceOnScreen = () => {
+    const text = (document.body && document.body.innerText) || "";
+    const found = ["Maya", "Miles"].filter((name) => new RegExp(`\\b${name}\\b`).test(text));
+    return found.length === 1 ? found[0].toLowerCase() : null;
+  };
   let call = null;
 
   document.addEventListener("click", (event) => {
     const text = (event.target && event.target.closest && event.target.closest("button, a, div")?.textContent) || "";
-    const match = text.match(/\b(Maya|Miles)\b/);
+    const match = text.match(/^\s*(Maya|Miles)\s*$/);
     if (match) voice = match[1].toLowerCase();
   }, true);
 
@@ -21,6 +50,7 @@
       const stream = await originalGetUserMedia.call(this, constraints);
       if (stream.getAudioTracks().length) {
         micStream = stream;
+        log("microphone captured");
         if (call) call.addMic(stream);
       }
       return stream;
@@ -45,10 +75,18 @@
     const sources = new Set();
     let stopped = false;
     recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
+    recorder.onerror = (event) => log("recorder error", event.error && event.error.name);
+    const voiceTimer = setInterval(() => { voice = voiceOnScreen() || voice; }, 2000);
     recorder.onstop = () => {
+      clearInterval(voiceTimer);
       context.close();
       const seconds = (Date.now() - startedAt.getTime()) / 1000;
-      if (seconds < MIN_SECONDS) return log("call too short, not saved");
+      const bytes = chunks.reduce((sum, chunk) => sum + chunk.size, 0);
+      log("stopped after", Math.round(seconds), "s,", bytes, "bytes");
+      if (seconds < MIN_SECONDS) {
+        showBadge("");
+        return log("call too short, not saved");
+      }
       const link = document.createElement("a");
       link.href = URL.createObjectURL(new Blob(chunks, { type: mimeType }));
       link.download = `sesame_${stamp(startedAt)}_${voice}.webm`;
@@ -57,8 +95,12 @@
       link.remove();
       setTimeout(() => URL.revokeObjectURL(link.href), 60000);
       log("saved", link.download);
+      showBadge("✓ Salvata per la trascrizione", "#2e7d32");
+      setTimeout(() => showBadge(""), 6000);
     };
+    if (context.state !== "running") context.resume().catch((e) => log("audio context", e.name));
     recorder.start(1000);
+    showBadge("● REC", "#c62828");
 
     const connect = (stream, channel) => {
       const track = stream.getAudioTracks()[0];
@@ -81,9 +123,11 @@
       },
     };
     if (micStream) current.addMic(micStream);
-    log("recording");
+    log("recording started");
     return current;
   }
+
+  window.addEventListener("pagehide", () => call && call.stop());
 
   const NativePeerConnection = window.RTCPeerConnection;
   if (!NativePeerConnection) return;
@@ -91,16 +135,27 @@
     constructor(...args) {
       super(...args);
       this.addEventListener("track", (event) => {
+        log("remote track", event.track.kind);
         if (event.track.kind !== "audio") return;
         if (!call) call = startCall();
         call.addRemote(event.streams[0] || new MediaStream([event.track]));
         const owner = call;
         event.track.addEventListener("ended", () => owner.stop());
       });
+      log("peer connection created");
+      let dropTimer = null;
       const finish = () => {
-        if (["closed", "failed"].includes(this.connectionState) || this.signalingState === "closed") call && call.stop();
+        log("state", this.connectionState, this.iceConnectionState, this.signalingState);
+        clearTimeout(dropTimer);
+        if (["closed", "failed"].includes(this.connectionState) || this.signalingState === "closed") {
+          if (call) call.stop();
+        } else if (this.connectionState === "disconnected" || this.iceConnectionState === "disconnected") {
+          // A hang-up often only shows up as a connection that never comes back.
+          dropTimer = setTimeout(() => call && call.stop(), 5000);
+        }
       };
       this.addEventListener("connectionstatechange", finish);
+      this.addEventListener("iceconnectionstatechange", finish);
       this.addEventListener("signalingstatechange", finish);
     }
     close() {
