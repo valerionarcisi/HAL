@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Sesame recorder",
-  "version": "1.2",
+  "version": "1.3",
   "description": "Saves each Sesame call as a stereo audio file (left: you, right: Sesame) in Downloads, for local transcription.",
   "content_scripts": [
     {

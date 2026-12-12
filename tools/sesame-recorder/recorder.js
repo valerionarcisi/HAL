@@ -38,11 +38,36 @@
   };
   let call = null;
 
-  document.addEventListener("click", (event) => {
-    const text = (event.target && event.target.closest && event.target.closest("button, a, div")?.textContent) || "";
-    const match = text.match(/^\s*(Maya|Miles)\s*$/);
-    if (match) voice = match[1].toLowerCase();
-  }, true);
+  // The app starts the call on press and swaps the screen, so a later "click" may never come.
+  // Walk up from the pressed element to the first one that names exactly one voice.
+  const rememberVoice = (event) => {
+    if (call) return;
+    for (let el = event.target; el && el !== document.body; el = el.parentElement) {
+      const names = ["Maya", "Miles"].filter((name) => (el.textContent || "").includes(name));
+      if (names.length === 1) {
+        voice = names[0].toLowerCase();
+        log("voice", voice);
+        return;
+      }
+      if (names.length > 1) break;
+    }
+    // Pressed on the card but off its label: the card is half of a box holding both voices,
+    // so take the label nearest to the pointer.
+    if (event.clientX === undefined) return;
+    let best = null;
+    for (const label of document.querySelectorAll("p")) {
+      const name = (label.textContent || "").trim();
+      if (!/^(Maya|Miles)$/.test(name)) continue;
+      const box = label.getBoundingClientRect();
+      const distance = Math.hypot(event.clientX - (box.left + box.width / 2), event.clientY - (box.top + box.height / 2));
+      if (!best || distance < best.distance) best = { name, distance };
+    }
+    if (best && best.distance < 400) {
+      voice = best.name.toLowerCase();
+      log("voice", voice);
+    }
+  };
+  for (const type of ["pointerdown", "keydown"]) document.addEventListener(type, rememberVoice, true);
 
   const originalGetUserMedia = navigator.mediaDevices && navigator.mediaDevices.getUserMedia;
   if (originalGetUserMedia) {
