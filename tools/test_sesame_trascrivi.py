@@ -44,6 +44,7 @@ class TestPending(unittest.TestCase):
     def test_files_still_being_written_wait(self):
         touch(os.path.join(self.inbox, "fresh.m4a"), age=10)
         self.assertEqual(self.names(), [])
+        self.assertEqual(len(st.pending_files([self.inbox], set(), settle=0)), 1)
 
 
 class TestTranscriptText(unittest.TestCase):

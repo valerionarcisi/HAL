@@ -39,7 +39,7 @@ def notify(message):
     notify_with_title(message, "Conversazioni Sesame")
 
 
-def pending_files(folders, only_sesame_in, now=None):
+def pending_files(folders, only_sesame_in, now=None, settle=SETTLE_SECONDS):
     """Finished recordings, oldest first. In only_sesame_in folders (Downloads) only the extension's files count."""
     now = now or time.time()
     found = []
@@ -58,7 +58,7 @@ def pending_files(folders, only_sesame_in, now=None):
                 continue
             if name.startswith(".") or not name.lower().endswith(MEDIA_EXTENSIONS) or not os.path.isfile(path):
                 continue
-            if now - os.path.getmtime(path) < SETTLE_SECONDS:
+            if now - os.path.getmtime(path) < settle:
                 continue
             found.append(path)
     return sorted(found, key=os.path.getmtime)
@@ -200,6 +200,12 @@ def main():
     folders = [os.path.expanduser(f) for f in args.da + args.solo_sesame]
     only_sesame = {os.path.expanduser(f) for f in args.solo_sesame}
     done, failed = [], []
+    # Started by launchd when a watched folder changes, never on a timer: a file still being
+    # written (or synced from the iPhone) is waited for here, up to ten minutes.
+    for _ in range(10):
+        if len(pending_files(folders, only_sesame, settle=0)) == len(pending_files(folders, only_sesame)):
+            break
+        time.sleep(60)
     for path in pending_files(folders, only_sesame):
         try:
             target = process(path, args.out, args.whisper_modello, args.nome)
