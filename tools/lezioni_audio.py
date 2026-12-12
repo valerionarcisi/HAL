@@ -460,10 +460,10 @@ def write_site_done(numbers, target):
         raise OSError("non riesco ad aggiornare le lezioni fatte sul NAS")
 
 
-def notify(message):
+def notify(message, title="Lezioni del corso"):
     subprocess.run(
-        ["osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "Lezioni del corso"',
-         "-e", "end run", message],
+        ["osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+         "-e", "end run", message, title],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 

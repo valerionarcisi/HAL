@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Sesame recorder",
+  "version": "1.0",
+  "description": "Saves each Sesame call as a stereo audio file (left: you, right: Sesame) in Downloads, for local transcription.",
+  "content_scripts": [
+    {
+      "matches": ["https://app.sesame.com/*"],
+      "js": ["recorder.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    }
+  ]
+}
