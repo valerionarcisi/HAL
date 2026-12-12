@@ -4,7 +4,7 @@
 Picks up recordings from inbox folders: the stereo files saved by the
 `sesame-recorder` Chrome extension (left = you, right = Sesame) and any audio or
 video dropped in by hand, e.g. an iPhone screen recording. whisper.cpp runs on
-this Mac; nothing is uploaded. A transcribed recording goes to the Trash.
+this Mac; nothing is uploaded. A transcribed recording is deleted: only the text is kept.
 
 Requirements: Python 3.9+, ffmpeg and whisper-cpp (`brew install ffmpeg whisper-cpp`).
 
@@ -179,15 +179,6 @@ def output_path(folder, when, who):
     return path
 
 
-def move_to_trash(path):
-    trash = os.path.expanduser("~/.Trash")
-    target = os.path.join(trash, os.path.basename(path))
-    if os.path.exists(target):
-        stem, ext = os.path.splitext(target)
-        target = f"{stem} {int(time.time())}{ext}"
-    shutil.move(path, target)
-
-
 def process(path, out_folder, model, me):
     text = transcribe(path, model, me)
     if not text:
@@ -199,7 +190,8 @@ def process(path, out_folder, model, me):
                 "Trascrizione automatica: parole e nomi possono essere sbagliati.\n\n"
                 f"{text}\n")
     os.replace(target + ".part", target)
-    move_to_trash(path)
+    # Only once the transcript is safely written; a failed one keeps its recording.
+    os.remove(path)
     return target
 
 

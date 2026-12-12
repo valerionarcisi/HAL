@@ -87,8 +87,6 @@ class TestProcess(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.out = os.path.join(self.tmp.name, "out")
         os.makedirs(self.out)
-        self.trash = os.path.join(self.tmp.name, "trash")
-        os.makedirs(self.trash)
         self.audio = os.path.join(self.tmp.name, "sesame_2026-12-12_153000_maya.webm")
         touch(self.audio)
 
@@ -96,17 +94,15 @@ class TestProcess(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_process(self, text):
-        with mock.patch.object(st, "transcribe", return_value=text), \
-                mock.patch.object(st.os.path, "expanduser", return_value=self.trash):
+        with mock.patch.object(st, "transcribe", return_value=text):
             return st.process(self.audio, self.out, "model", "Valerio")
 
-    def test_writes_markdown_and_trashes_audio(self):
+    def test_writes_markdown_and_deletes_audio(self):
         target = self.run_process("**Valerio** [0:00:00]: Hi.")
         self.assertEqual(os.path.basename(target), "2026-12-12 15.30 - Maya.md")
         with open(target, encoding="utf-8") as f:
             self.assertTrue(f.read().startswith("# Conversazione con Maya — 12/12/2026 15:30"))
-        self.assertFalse(os.path.exists(self.audio))
-        self.assertEqual(os.listdir(self.trash), [os.path.basename(self.audio)])
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["out"])
 
     def test_same_minute_does_not_overwrite(self):
         open(os.path.join(self.out, "2026-12-12 15.30 - Maya.md"), "w").close()
