@@ -468,20 +468,37 @@ def notify(message, title="Lezioni del corso"):
     )
 
 
+def nas_has_lesson(number, target):
+    host, folder = target.split(":", 1)
+    script = f'for f in {folder}/{number:02d}\\ -\\ *.mp3; do [ -f "$f" ] && echo found; done; true'
+    result = ssh(host, script)
+    if result.returncode:
+        raise OSError("non riesco a leggere le lezioni sul NAS")
+    return b"found" in result.stdout
+
+
 def sync_lesson(lesson, referer, audio_dir, transcript_dir, nas, model):
-    """Bring one lesson up to date; return what changed, for the final notice."""
+    """Bring one lesson up to date; return what changed, for the final notice.
+
+    With a NAS the audio lives only there: it is downloaded to a temporary folder,
+    copied to the NAS and never kept on this Mac. Without one it stays in audio_dir."""
     name, changes = lesson_name(lesson), []
-    audio = find_numbered(audio_dir, lesson["number"], "mp3")
-    if not lesson["done"] and not audio:
-        error = download_audio(lesson, referer, os.path.join(audio_dir, name), "mp3")
-        if error:
-            raise OSError(f"audio non scaricato: {error}")
-        audio = find_numbered(audio_dir, lesson["number"], "mp3")
-        changes.append("audio")
-    if not find_numbered(transcript_dir, lesson["number"], "md"):
-        vtt = fetch_subtitles(lesson, referer)
-        if not vtt and model:
-            with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
+        if nas:
+            folder, audio = tmp, None
+            want_audio = not lesson["done"] and not nas_has_lesson(lesson["number"], nas)
+        else:
+            folder, audio = audio_dir, find_numbered(audio_dir, lesson["number"], "mp3")
+            want_audio = not lesson["done"] and not audio
+        if want_audio:
+            error = download_audio(lesson, referer, os.path.join(folder, name), "mp3")
+            if error:
+                raise OSError(f"audio non scaricato: {error}")
+            audio = find_numbered(folder, lesson["number"], "mp3")
+            changes.append("audio")
+        if not find_numbered(transcript_dir, lesson["number"], "md"):
+            vtt = fetch_subtitles(lesson, referer)
+            if not vtt and model:
                 source = audio
                 if not source:
                     error = download_audio(lesson, referer, os.path.join(tmp, "lesson"), "mp3")
@@ -489,18 +506,20 @@ def sync_lesson(lesson, referer, audio_dir, transcript_dir, nas, model):
                         raise OSError(f"audio per la trascrizione non scaricato: {error}")
                     source = os.path.join(tmp, "lesson.mp3")
                 vtt = whisper_vtt(source, model)
-        text = vtt_to_paragraphs(vtt) if vtt else ""
-        if not text:
-            raise OSError("trascrizione non riuscita")
-        write_transcript(os.path.join(transcript_dir, name + ".md"), lesson["title"], text)
-        changes.append("trascrizione")
-    if nas and audio and not lesson["done"] and push_to_nas(audio, nas):
-        changes.append("HAL")
+            text = vtt_to_paragraphs(vtt) if vtt else ""
+            if not text:
+                raise OSError("trascrizione non riuscita")
+            write_transcript(os.path.join(transcript_dir, name + ".md"), lesson["title"], text)
+            changes.append("trascrizione")
+        if nas and want_audio and audio:
+            push_to_nas(audio, nas)
+            changes.append("HAL")
     return changes
 
 
 def sync(lessons, referer, args):
-    os.makedirs(args.cartella, exist_ok=True)
+    if not args.nas:
+        os.makedirs(args.cartella, exist_ok=True)
     os.makedirs(args.trascrizioni_in, exist_ok=True)
     new, failed = [], []
     for lesson in (l for l in lessons if l["vimeo_id"]):

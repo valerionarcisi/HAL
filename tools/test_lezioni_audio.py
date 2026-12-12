@@ -170,40 +170,64 @@ class TestSync(unittest.TestCase):
         open(f"{out_base}.{fmt}", "wb").write(b"mp3")
         return None
 
-    def run_sync(self, lesson, subtitles=VTT, whisper=None, nas="nas:lezioni", pushed=True):
+    def run_sync(self, lesson, subtitles=VTT, whisper=None, nas="nas:lezioni", on_nas=False):
+        seen = {}
+
+        def fake_push(path, target):
+            seen["pushed"] = (os.path.basename(path), os.path.exists(path))
+            return True
+
         with mock.patch.object(la, "download_audio", side_effect=self.fake_download) as download, \
                 mock.patch.object(la, "fetch_subtitles", return_value=subtitles), \
                 mock.patch.object(la, "whisper_vtt", return_value=whisper) as transcribe, \
-                mock.patch.object(la, "push_to_nas", return_value=pushed) as push:
+                mock.patch.object(la, "nas_has_lesson", return_value=on_nas), \
+                mock.patch.object(la, "push_to_nas", side_effect=fake_push) as push:
             changes = la.sync_lesson(lesson, "https://example.test/", self.audio, self.text, nas, "model.bin")
+        self.pushed = seen.get("pushed")
         return changes, download, transcribe, push
 
-    def test_new_lesson_gets_audio_transcript_and_hal(self):
+    def test_new_lesson_goes_to_the_nas_without_a_copy_on_the_mac(self):
         changes, _, _, push = self.run_sync(self.lesson())
         self.assertEqual(changes, ["audio", "trascrizione", "HAL"])
-        self.assertTrue(la.find_numbered(self.audio, 23, "mp3"))
+        self.assertEqual(self.pushed, ("23 - Lezione 16 Il finale.mp3", True))
+        self.assertEqual(push.call_args.args[1], "nas:lezioni")
+        self.assertEqual(os.listdir(self.audio), [])
         with open(la.find_numbered(self.text, 23, "md"), encoding="utf-8") as f:
             self.assertIn("[0:00:01] Ciao a tutti.", f.read())
-        self.assertEqual(push.call_args.args[1], "nas:lezioni")
+
+    def test_lesson_already_on_the_nas_is_not_downloaded(self):
+        open(os.path.join(self.text, "23 - x.md"), "w").write("x")
+        changes, download, _, push = self.run_sync(self.lesson(), on_nas=True)
+        self.assertEqual(changes, [])
+        download.assert_not_called()
+        push.assert_not_called()
+
+    def test_new_lesson_without_subtitles_is_transcribed_from_the_same_download(self):
+        changes, download, transcribe, _ = self.run_sync(self.lesson(), subtitles=None, whisper=self.VTT)
+        self.assertEqual(changes, ["audio", "trascrizione", "HAL"])
+        self.assertEqual(download.call_count, 1)
+        self.assertTrue(transcribe.call_args.args[0].endswith("23 - Lezione 16 Il finale.mp3"))
+
+    def test_without_nas_the_audio_stays_in_the_folder(self):
+        changes, _, _, push = self.run_sync(self.lesson(), nas=None)
+        self.assertEqual(changes, ["audio", "trascrizione"])
+        self.assertTrue(la.find_numbered(self.audio, 23, "mp3"))
+        push.assert_not_called()
+        changes, download, _, _ = self.run_sync(self.lesson(), nas=None)
+        self.assertEqual(changes, [])
+        download.assert_not_called()
 
     def test_done_lesson_only_gets_transcript(self):
         changes, download, _, push = self.run_sync(self.lesson(done=True))
         self.assertEqual(changes, ["trascrizione"])
         download.assert_not_called()
         push.assert_not_called()
-        self.assertEqual(os.listdir(self.audio), [])
 
     def test_done_lesson_without_subtitles_uses_whisper_on_a_temporary_audio(self):
         changes, download, transcribe, _ = self.run_sync(self.lesson(done=True), subtitles=None, whisper=self.VTT)
         self.assertEqual(changes, ["trascrizione"])
         self.assertTrue(download.called)
         self.assertEqual(os.listdir(self.audio), [])
-
-    def test_up_to_date_lesson_changes_nothing(self):
-        self.run_sync(self.lesson())
-        changes, download, _, _ = self.run_sync(self.lesson(), pushed=False)
-        self.assertEqual(changes, [])
-        download.assert_not_called()
 
     def test_retitled_lesson_is_matched_by_number(self):
         open(os.path.join(self.text, "23 - Vecchio titolo.md"), "w").write("x")
@@ -235,6 +259,15 @@ class TestSync(unittest.TestCase):
             self.same = False
             self.assertTrue(la.push_to_nas(path, "nas:lezioni"))
         self.assertIn("lezioni/'07 - L'\"'\"'eroe (1).mp3'", calls[1])
+
+    def test_nas_lookup_by_number(self):
+        with mock.patch.object(la, "ssh", return_value=mock.Mock(returncode=0, stdout=b"found\n")) as call:
+            self.assertTrue(la.nas_has_lesson(7, "nas:arr/hal/lezioni"))
+        self.assertIn("arr/hal/lezioni/07\\ -\\ *.mp3", call.call_args.args[1])
+        with mock.patch.object(la, "ssh", return_value=mock.Mock(returncode=0, stdout=b"")):
+            self.assertFalse(la.nas_has_lesson(7, "nas:arr/hal/lezioni"))
+        with mock.patch.object(la, "ssh", return_value=mock.Mock(returncode=255, stdout=b"")), self.assertRaises(OSError):
+            la.nas_has_lesson(7, "nas:arr/hal/lezioni")
 
     def test_sync_reports_site_done_lessons_to_hal(self):
         args = mock.Mock(cartella=self.audio, trascrizioni_in=self.text, nas="nas:lezioni", whisper_modello=None)
