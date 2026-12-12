@@ -39,6 +39,22 @@ def notify(message):
     notify_with_title(message, "Conversazioni Sesame")
 
 
+def collect(from_folders, inbox):
+    """Move the extension's recordings out of Downloads into the inbox at once.
+    Chrome gives a download its final name only when it is complete."""
+    moved = 0
+    for folder in from_folders:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if SESAME_NAME.match(name) and not os.path.exists(os.path.join(inbox, name)):
+                shutil.move(os.path.join(folder, name), os.path.join(inbox, name))
+                moved += 1
+    return moved
+
+
 def pending_files(folders, only_sesame_in, now=None, settle=SETTLE_SECONDS):
     """Finished recordings, oldest first. In only_sesame_in folders (Downloads) only the extension's files count."""
     now = now or time.time()
@@ -197,6 +213,8 @@ def main():
     ap.add_argument("--non-riuscite", help="dove spostare le registrazioni che non riesce a trascrivere")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    inbox = os.path.expanduser(args.da[0])
+    collect([os.path.expanduser(f) for f in args.solo_sesame], inbox)
     folders = [os.path.expanduser(f) for f in args.da + args.solo_sesame]
     only_sesame = {os.path.expanduser(f) for f in args.solo_sesame}
     done, failed = [], []

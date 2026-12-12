@@ -41,6 +41,14 @@ class TestPending(unittest.TestCase):
         touch(os.path.join(self.inbox, ".hidden.m4a"))
         self.assertEqual(self.names(), ["RPReplay_Final.MP4", "sesame_2026-12-12_153000_maya.webm"])
 
+    def test_extension_files_leave_downloads_at_once(self):
+        touch(os.path.join(self.downloads, "sesame_2026-12-12_153000_maya.webm"), age=1)
+        touch(os.path.join(self.downloads, "sesame_2026-12-12_160000_maya.webm.crdownload"), age=1)
+        touch(os.path.join(self.downloads, "holiday.mp4"), age=1)
+        self.assertEqual(st.collect([self.downloads, "/does/not/exist"], self.inbox), 1)
+        self.assertEqual(sorted(os.listdir(self.downloads)), ["holiday.mp4", "sesame_2026-12-12_160000_maya.webm.crdownload"])
+        self.assertEqual(os.listdir(self.inbox), ["sesame_2026-12-12_153000_maya.webm"])
+
     def test_files_still_being_written_wait(self):
         touch(os.path.join(self.inbox, "fresh.m4a"), age=10)
         self.assertEqual(self.names(), [])
