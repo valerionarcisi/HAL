@@ -153,6 +153,7 @@ Extracts `{type, name, year|season+episode}` from the basename:
 3. **Movie regex** — `(.+?)[.\s_-]*\(?(\d{4})\)?(?:[.\s_\-)\]]|$)` supports year with or without parentheses, with or without trailing separator. Crucial for files like `Title (2002).mkv` where `)` is not a separator.
 4. **Fallback** — strips common quality/codec tags (`720p`, `x264`, `bluray`, etc.) and returns `type: "unknown"`.
 5. **Title normalization** (`_clean_title`) — converts dots/underscores to spaces but preserves internal hyphens (so `Punch-Drunk` is not split).
+6. **Edition stripping** (`_strip_edition`, films only) — drops a trailing edition written before the year (`Argo Extended Cut (2012)` → `Argo`), which made TMDb find nothing. Never empties a title, and leaves `Final Cut` alone because it is also a real title.
 
 ### English Sub Discovery (`find_english_sub`)
 Checks for an existing English subtitle file alongside the video, trying the common suffixes in priority order: `.en.srt` → `.eng.srt` → `.english.srt`. Used everywhere the code needs to look up an English sub (translate prep, batch translate, cost estimation, single-job worker fallback). Centralising this in one helper prevents the class of bugs where a file saved by Radarr/Sonarr as `.eng.srt` is missed by code that hardcodes `.en.srt`.

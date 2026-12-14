@@ -287,6 +287,29 @@ class TestParseVideo(unittest.TestCase):
         self.assertNotIn("720p", result["name"])
         self.assertIn("SomeMovie", result["name"])
 
+    def test_movie_drops_edition_before_year(self):
+        for fname, name, year in (
+            ("Argo Extended Cut (2012) [1080p].mp4", "Argo", 2012),
+            ("Kingdom.of.Heaven.Directors.Cut.2005.1080p.mkv", "Kingdom of Heaven", 2005),
+            ("Blade Runner - The Director's Cut (1982).mkv", "Blade Runner", 1982),
+            ("Aliens [Special Edition] (1986).mkv", "Aliens", 1986),
+            ("Das Boot Extended Remastered 1981.mkv", "Das Boot", 1981),
+        ):
+            with self.subTest(fname):
+                result = hal.parse_video(f"/media/films/{fname}")
+                self.assertEqual((result["name"], result["year"]), (name, year))
+
+    def test_movie_keeps_titles_that_look_like_editions(self):
+        for fname, name in (
+            ("Director's Cut (2016).mkv", "Director's Cut"),
+            ("The Final Cut (2004).mkv", "The Final Cut"),
+            ("Uncut Gems (2019) [720p].mp4", "Uncut Gems"),
+            ("Unrated (2009).mkv", "Unrated"),
+            ("The Cut (2014).mkv", "The Cut"),
+        ):
+            with self.subTest(fname):
+                self.assertEqual(hal.parse_video(f"/media/films/{fname}")["name"], name)
+
 
 class TestPlaceholderDetection(unittest.TestCase):
     def _fake_sub(self, n_blocks, footer=""):

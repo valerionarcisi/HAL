@@ -545,6 +545,23 @@ def _clean_title(s):
     return s.strip(" -")
 
 
+# An edition written between the title and the year ("Argo Extended Cut (2012)")
+# makes TMDb find nothing. "Final Cut" is left out: it is also a real title.
+_EDITION_SUFFIX_RE = re.compile(
+    r"(?<=\w)[\s\-:\[(]+(?:the\s+)?(?:(?:extended|theatrical|unrated|uncut|special|director'?s)\s+(?:cut|edition|version)|"
+    r"extended|unrated|remastered)[\s\])]*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_edition(title):
+    prev = None
+    while prev != title:
+        prev = title
+        title = _EDITION_SUFFIX_RE.sub("", title)
+    return title
+
+
 def parse_video(filepath):
     fname = os.path.basename(filepath)
     name_no_ext = os.path.splitext(fname)[0]
@@ -558,7 +575,7 @@ def parse_video(filepath):
     # Movie: Name Year  or  Name (Year)
     m = re.search(r"(.+?)[.\s_\-]*\(?(\d{4})\)?(?:[.\s_\-)\]]|$)", name_no_ext)
     if m:
-        return {"type": "movie", "name": _clean_title(m.group(1)), "year": int(m.group(2))}
+        return {"type": "movie", "name": _strip_edition(_clean_title(m.group(1))), "year": int(m.group(2))}
 
     # Fallback: use filename without extension, cleaned up
     # Avoid using media root folders like "films" or "series" as name
