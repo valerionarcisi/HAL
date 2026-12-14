@@ -255,15 +255,16 @@ Type any text in Telegram to search. Handles dots/underscores in filenames (e.g.
 
 ### Plain phrases (`handle_free_text` → `understand_phrase`)
 
-A message with no slash and no link goes to `handle_free_text()` (main thread). `understand_phrase(text, library)` is pure: local regex rules, no LLM, no network. It returns `None` (→ `search_and_offer`, the old behaviour) or `{question, run, options}`.
+A message with no slash and no link goes to `handle_free_text()` (main thread). `understand_phrase(text, library)` is pure: local regex rules, no LLM, no network. It returns `{question, run, options}`, or `None` when the text is not a request it knows (→ `propose_for_text`).
 
-- **`run: true`** — the command only reads, so it starts at once: `/costi`, `/coda`, `/lista`, `/falliti`, `/stato`, `/aiuto`, `/bandi`, `/regione`, `/copione` (its list), `/sub`.
+- **`run: true`** — the command only reads, so it starts at once: `/costi`, `/coda`, `/lista`, `/falliti`, `/stato`, `/aiuto`, `/bandi`, `/regione`, `/copione` (its list), `/lezioni`, `/statistiche`, and `/sub` only when the phrase names subtitles and a title.
 - **`run: false`** — the options become buttons (`nl_go:<key>:<i>`, `nl_cancel:<key>`), stored for 2 days in `requests.json → pending_phrases`. A tap removes the entry first, so a second tap does nothing. No options = HAL only asks for the missing title.
 - **Same code path** — `_run_phrase_option` calls the handler from the `COMMANDS` registry. `_PHRASE_COMMANDS` is the closed list of reachable commands; `/reset`, `/ritraduci` and `/pulisci` are not in it because they delete without asking.
 - **Titles** — `library_index()` lists film and series folders. A message that is itself a library title is never read as a request ("CODA", "Trova l'infiltrato"). Library commands get the folder name as query; `SxxEyy` narrows it to one file (an episode that is not there is said, never widened to the series); a year picks between films with the same title. If the title is unknown, HAL says so and offers `/scarica`.
 - **Deleting** needs the whole remaining text to be one library title: "cancella Dune Parte Due" must never offer to delete "Dune". `/cancella` and `/rimuovi` then ask their own confirmation.
-- **Not read** — messages over 160 characters or on several lines.
-- **Learning** — a sentence of 3+ words that is not understood and matches no video is appended to `unknown_phrases.json` (last 200; skipped when it has a 20+ character token or words like password/token/chiave). Never logged.
+- **Everything else** (`propose_for_text`) — only answers and asks, never starts a search. A library title, or a sentence that names one → whether it has Italian subs, with buttons that fit (`/sub` if some are missing, `/sincronizza` if some exist, `/scarica` for films); protected works get no buttons. Part of several titles → the list (max 10) and one button for all. Greetings → a short answer. Otherwise "Non ho capito", with `/scarica <text>` and `/aiuto` as buttons. Text that may hold a secret is neither repeated nor stored.
+- **Not read** — messages over 160 characters or on several lines: HAL asks for one request on one line.
+- **Learning** — a sentence of 3+ words that is not understood and names no library title is appended to `unknown_phrases.json` (last 200; skipped when it has a 20+ character token or words like password/token/chiave). Never logged.
 
 ### Pasted links (`handle_pasted_link` → `do_link`)
 

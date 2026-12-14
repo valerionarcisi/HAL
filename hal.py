@@ -9516,7 +9516,7 @@ def _cmd_sub(arg, state, excludes):
     if not arg:
         tg_send(
             "Usa: <code>/sub nome film o serie</code>\n"
-            "Oppure scrivi semplicemente il nome senza slash."
+            "Oppure scrivi solo il nome: ti dico cosa posso farci."
         )
         return
     search_and_offer(arg, state)
@@ -12383,7 +12383,7 @@ COMMANDS = [
     # Search & download
     {"canonical": "/sub", "aliases": [], "handler": _cmd_sub,
      "group": "Cerca & scarica", "args": "<nome>",
-     "desc": "Cerca nella libreria (o scrivi direttamente il nome senza slash)"},
+     "desc": "Cerca i sottotitoli di un film o una serie in libreria"},
     {"canonical": "/cerca", "aliases": ["/search", "/find"], "handler": _cmd_cerca,
      "group": "Cerca & scarica", "args": "<titolo [anno]>",
      "desc": "Cerca un film su archive.org + YouTube e lo scarica in /media/films"},
@@ -12545,7 +12545,7 @@ def _cmd_aiuto(arg, state, excludes):
 
     lines.append(
         "\n💡 <b>Suggerimento:</b> scrivi direttamente il nome di un film/serie "
-        "(senza slash) per cercarlo nella libreria.\n"
+        "(senza slash): ti dico se ce l'hai e cosa posso farci.\n"
         "💬 Puoi anche chiedere a parole: «scaricami Paterson in italiano», «i sub di Dune sono fuori tempo», "
         "«quanto ho speso?».\n"
         "🔗 Oppure incolla o inoltra un link qualsiasi (file, post, bando, casa di produzione, PDF, Instagram): "
@@ -12602,16 +12602,18 @@ def dispatch_command(text, state, excludes):
 # The adapter in front of the commands for free text (CLAUDE.md §4 rule 0).
 # Local rules only: no LLM, no tokens. Commands that just read something run at
 # once; everything else is a question with buttons. Whatever is not understood
-# stays what it always was, a library search.
+# gets a question too (propose_for_text): a subtitle search starts only when the
+# phrase is about subtitles.
 
 _PHRASE_MAX_CHARS = 160
 _PHRASE_TTL = 2 * 86400
 UNKNOWN_PHRASES_MAX = 200
+_PHRASE_TITLES_MAX = 10
 
 # Every command a phrase may reach. /reset, /ritraduci and /pulisci are left out
 # on purpose: they delete things without asking first.
 _PHRASE_COMMANDS = ("/costi", "/coda", "/lista", "/falliti", "/stato", "/aiuto", "/bandi", "/regione", "/copione",
-                    "/sub", "/scarica", "/regista", "/sincronizza", "/traduci", "/subeng", "/cancella", "/rimuovi",
+                    "/lezioni", "/statistiche", "/sub", "/scarica", "/regista", "/sincronizza", "/traduci", "/subeng", "/cancella", "/rimuovi",
                     "/scansiona")
 
 _PHRASE_REGIONS = ("abruzzo", "alto adige", "basilicata", "calabria", "campania", "emilia romagna",
@@ -12631,8 +12633,16 @@ _PHRASE_READS = tuple((command, re.compile(pattern)) for command, pattern in (
     ("/falliti", r"^(?:i )?falliti$|\b(?:cosa|che cosa|quali).*\b(?:non (?:ha|hanno) funzionato|andat[oi] storto|fallit[oi])\b"),
     ("/stato", r"^(?:lo )?stato$|^come (?:va|stai|siamo messi)$"),
     ("/aiuto", r"^aiuto$|\bcosa (?:sai|puoi) fare\b|^come funzioni$"),
+    ("/lezioni", r"^(?:le )?lezioni$|\b(?:mandami|dammi|mostrami|che|quali|quante|ci sono)\b.*\blezion[ei]\b"),
+    ("/statistiche", r"^(?:le )?statistiche(?: del (?:blog|sito))?$|"
+                     r"\b(?:mandami|dammi|mostrami|come vanno|quali sono)\b.*\bstatistiche\b"),
     ("/bandi", r"^(?:i )?bandi\b|\b(?:che|quali|ci sono|c e|hai|mostrami|dimmi|qualche|nuovi|prossimi)\b.*\bband[oi]\b"),
 ))
+_PHRASE_SMALL_TALK_RE = re.compile(
+    r"^(?:(?:ciao|ehi|buongiorno|buonasera|buonanotte|salve|grazie|mille|tante|prego|ok|okay|va bene|bene|perfetto|"
+    r"ottimo|bravo|hal)(?: |$))+$")
+_PHRASE_BARE_GET_RE = re.compile(r"^(?:scarica|scaricami|trova|trovami|cerca|cercami)(?: (?:un|il) film)?$")
+_PHRASE_PRIVATE_RE = re.compile(r"\S{20,}|\b(?:password|passwd|pin|token|chiave|codice|key)\b", re.IGNORECASE)
 _PHRASE_HOUSES_RE = re.compile(r"\b(?:case|casa di produzione|produttor[ei]|produttrici|produzioni)\b")
 _PHRASE_SUBS_RE = re.compile(r"\b(?:subs?|sottotitol[oi])\b")
 _PHRASE_SYNC_RE = re.compile(r"\b(?:r?i?allinea\w*|sincronizz\w+|sistema\w*|sfasat[oi]|fuori (?:tempo|sync|sincrono)|"
@@ -12728,7 +12738,7 @@ def _title_in_phrase(folded, library):
     if len(dated) == 1:
         return dated[0]
     if len(same) > 1:
-        return {**best, "query": best["name"]}
+        return {**best, "query": best["name"], "files": [path for e in same for path in e["files"]]}
     return best
 
 
@@ -12783,8 +12793,79 @@ def _ask_on_library(text, folded, library, rest, question, *options):
                           ("/scarica", rest, "🎬 Sì, cercalo"))
 
 
+def _offer_for_entry(entry, text):
+    """What can be done with a title that is in the library. Nothing starts here."""
+    query, label = _library_query(entry, text)
+    if query is None:
+        return _phrase_result(f"Non trovo <b>{html.escape(label)}</b> in libreria.")
+    files = entry["files"]
+    if any(is_protected(f) for f in files):
+        return _phrase_result(f"📁 <b>{html.escape(label)}</b> è roba tua: è in libreria e non la tocco.")
+    if query != entry["query"]:
+        files = [f for f in files if os.path.splitext(os.path.basename(f))[0] == query]
+    done = sum(has_italian_sub(f) for f in files)
+    if files and done == len(files):
+        status = "Ha già i sottotitoli italiani."
+    elif done:
+        status = f"Sottotitoli italiani: {done} video su {len(files)}."
+    else:
+        status = "Senza sottotitoli italiani."
+    options = []
+    if not files or done < len(files):
+        options.append(("/sub", query, "📝 Cerca i sottotitoli"))
+    if done:
+        options.append(("/sincronizza", query, "🔄 Riallinea i sottotitoli"))
+    if entry["kind"] == "film":
+        options.append(("/scarica", entry["name"], "🎬 Scarica un'altra versione"))
+    return _phrase_result(f"📁 <b>{html.escape(label)}</b> è in libreria. {status}\nCosa ti serve?", *options)
+
+
+def _offer_for_series(title, text, library):
+    entry = _title_in_phrase(_fold(title), library)
+    if entry:
+        return _offer_for_entry(entry, text)
+    return _phrase_result(f"Non trovo <b>{html.escape(title)}</b> in libreria. "
+                          "Le serie non so scaricarle, solo i film.")  # Radarr only knows films
+
+
+def propose_for_text(text, library):
+    """The answer to a message understand_phrase() did not read as a request:
+    (result, known). Always a question, never a search that starts by itself."""
+    text = re.sub(r"[\s?!.…]+$", "", (text or "").strip().replace("’", "'"))
+    if len(text) > _PHRASE_MAX_CHARS or "\n" in text:
+        return _phrase_result("Il messaggio è troppo lungo per me. Scrivimi una richiesta sola, su una riga."), False
+    folded = _fold(text)
+    entry = _title_in_phrase(folded, library)
+    if entry and entry["key"] == folded:
+        return _offer_for_entry(entry, text), True
+    if _PHRASE_SMALL_TALK_RE.match(folded):
+        return _phrase_result("👋 Eccomi. Dimmi cosa ti serve, per esempio «scaricami Paterson» o «lezioni».\n"
+                              "Per vedere tutto scrivi «aiuto»."), True
+    partial = [e for e in library if folded and f" {folded} " in f" {e['key']} "]
+    if len(partial) == 1:
+        return _offer_for_entry(partial[0], text), True
+    shown = html.escape(text)
+    if len(partial) > _PHRASE_TITLES_MAX:
+        return _phrase_result(f"Ho {len(partial)} titoli con «{shown}». Scrivimi il titolo più completo."), True
+    if partial:
+        titles = "\n".join(f"• {html.escape(e['name'])}" for e in partial)
+        return _phrase_result(f"Ho {len(partial)} titoli con «{shown}»:\n{titles}\nPer uno solo, scrivimi il titolo completo.",
+                              ("/sub", text, "📝 Cerca i sottotitoli di tutti")), True
+    if entry:
+        return _offer_for_entry(entry, text), True
+    series = _PHRASE_SERIES_LEAD_RE.match(text)
+    if series:
+        return _offer_for_series(text[series.end():], text, library), True
+    if _PHRASE_PRIVATE_RE.search(text):  # the text would end up in requests.json
+        return _phrase_result("Non ho capito. Scrivi «aiuto» per vedere cosa so fare."), False
+    have = _PHRASE_HAVE_RE.match(text)
+    title = have.group(1) if have else text
+    return _phrase_result(f"Non ho capito. Se «{html.escape(title)}» è un film, posso cercarlo da scaricare.",
+                          ("/scarica", title, "🎬 Sì, cercalo"), ("/aiuto", "", "❓ Cosa sai fare")), False
+
+
 def understand_phrase(text, library):
-    """What a message without a slash asks for, or None for a plain title search.
+    """What a message without a slash asks for, or None (see propose_for_text).
     Returns {question, run, options}: `run` means the only option just reads
     something and can start at once; otherwise the options become buttons."""
     text = (text or "").strip().replace("’", "'")
@@ -12846,7 +12927,7 @@ def understand_phrase(text, library):
                                    ("/cancella", "🗑 Cancellali e cercane altri"))
         if entry:
             return _phrase_run("/sub", _library_query(entry, text)[0] or entry["query"])
-        return _ask_on_library(text, folded, library, of_title, "") if of_title else None
+        return _ask_on_library(text, folded, library, of_title, "")
 
     if _PHRASE_HOUSES_RE.search(folded):
         for region in _PHRASE_REGIONS:
@@ -12860,6 +12941,8 @@ def understand_phrase(text, library):
     if _PHRASE_SCAN_RE.match(text) and re.search(r"\b(?:libreria|scansione|nuovi film)\b", folded):
         return _phrase_result("Controllo adesso se ci sono video senza sottotitoli?", ("/scansiona", "", "🔍 Sì, controlla"))
 
+    if _PHRASE_BARE_GET_RE.match(folded):
+        return _phrase_result("Quale film? Scrivimi la frase con il titolo.")
     request = _PHRASE_GET_RE.match(text) or _PHRASE_SEE_RE.match(text)
     wanted = _PHRASE_NOW_RE.sub("", request.group(1).strip()) if request else text
     for pattern in _PHRASE_DIRECTOR_RES:
@@ -12872,8 +12955,8 @@ def understand_phrase(text, library):
         return _phrase_result("Quale film? Scrivimi la frase con il titolo.")
     if request and not re.match(r"(?:di|a|qualcosa|qualche)\b", wanted, re.IGNORECASE):
         series = _PHRASE_SERIES_LEAD_RE.match(wanted)
-        if series:  # Radarr only knows films
-            return _phrase_run("/sub", wanted[series.end():])
+        if series:
+            return _offer_for_series(wanted[series.end():], text, library)
         title = _PHRASE_FILM_LEAD_RE.sub("", wanted)
         return _ask_download(title, in_library=any(e["key"] == _fold(title) for e in library))
 
@@ -12881,7 +12964,7 @@ def understand_phrase(text, library):
     if have:
         entry = _title_in_phrase(_fold(have.group(1)), library)
         if entry and entry["key"] == _fold(have.group(1)):
-            return _phrase_run("/sub", entry["query"])
+            return _offer_for_entry(entry, text)
     return None
 
 
@@ -12891,7 +12974,7 @@ def remember_unknown_phrase(text):
     text = re.sub(r"\s+", " ", text or "").strip()
     if len(text.split()) < 3 or len(text) > _PHRASE_MAX_CHARS:
         return
-    if re.search(r"\S{20,}", text) or re.search(r"\b(?:password|passwd|pin|token|chiave|codice|key)\b", text, re.I):
+    if _PHRASE_PRIVATE_RE.search(text):
         return
     try:
         phrases = []
@@ -12915,11 +12998,13 @@ def _run_phrase_option(option, state, excludes):
 
 def handle_free_text(text, state, excludes):
     """Main thread: a message with no slash and no link."""
-    understood = understand_phrase(text, library_index())
+    library = library_index()
+    understood = understand_phrase(text, library)
     if not understood:
-        if search_and_offer(text.lower(), state) == 0:
+        understood, known = propose_for_text(text, library)
+        log.info(f"phrase: not a request, known={known} options={len(understood['options'])}")
+        if not known:
             remember_unknown_phrase(text)
-        return
     if understood["run"]:
         return _run_phrase_option(understood["options"][0], state, excludes)
     if not understood["options"]:

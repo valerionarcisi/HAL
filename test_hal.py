@@ -10699,7 +10699,12 @@ class TestUnderstandPhrase(unittest.TestCase):
         self.assertNotIn("già in libreria", self.understand("scaricami Dune Parte Due")["question"])
 
     def test_series_are_not_offered_as_films(self):
-        self.assertRuns("trovami la serie Severance", "/sub", "Severance")
+        got = self.understand("trovami la serie Severance")
+        self.assertFalse(got["run"])
+        self.assertIn("in libreria", got["question"])
+        got = self.understand("trovami la serie Twin Peaks")
+        self.assertEqual(got["options"], [])
+        self.assertIn("Twin Peaks", got["question"])
 
     def test_director(self):
         self.assertAsks("film di Kaurismäki", ("/regista", "Kaurismäki"))
@@ -10717,7 +10722,24 @@ class TestUnderstandPhrase(unittest.TestCase):
         self.assertAsks("traduci i sottotitoli di Dune", ("/traduci", "Dune"))
         self.assertIn("costo", self.understand("traduci Dune")["question"])
         self.assertRuns("mancano i sottotitoli a Casa Howard", "/sub", "Casa Howard")
-        self.assertRuns("ho Dune?", "/sub", "Dune")
+        got = self.understand("ho Dune?")
+        self.assertFalse(got["run"])
+        self.assertIn("in libreria", got["question"])
+
+    def test_subtitles_without_a_title_ask_which_one(self):
+        for text in ("hai trovato i sub?", "i sottotitoli"):
+            with self.subTest(text):
+                got = self.understand(text)
+                self.assertEqual(got["options"], [])
+                self.assertIn("Di quale", got["question"])
+
+    def test_lessons_and_statistics(self):
+        for text in ("lezioni", "le lezioni", "mandami l'ultima lezione", "che lezioni ci sono?"):
+            with self.subTest(text):
+                self.assertRuns(text, "/lezioni")
+        for text in ("statistiche", "dammi le statistiche del blog"):
+            with self.subTest(text):
+                self.assertRuns(text, "/statistiche")
 
     def test_one_episode(self):
         self.assertAsks("i sub di Severance S01E03 sono sfasati", ("/sincronizza", "Severance.S01E03.1080p"))
@@ -10767,7 +10789,9 @@ class TestUnderstandPhrase(unittest.TestCase):
         self.assertAsks("sincronizza tutto", ("/sincronizza", "all"))
 
     def test_download_without_a_title(self):
-        self.assertEqual(self.understand("scarica il film")["options"], [])
+        for text in ("scarica il film", "scarica", "scaricami"):
+            with self.subTest(text):
+                self.assertEqual(self.understand(text)["options"], [])
         self.assertIsNone(self.understand("vorrei vedere qualcosa di leggero"))
 
     def test_library_action_on_a_missing_title(self):
@@ -10786,11 +10810,11 @@ class TestUnderstandPhrase(unittest.TestCase):
                 got = self.commands(text) or []
                 self.assertFalse({c for c, _ in got} & {"/reset", "/ritraduci", "/pulisci", "/rimuovi", "/cancella"})
 
-    def test_plain_titles_stay_library_searches(self):
+    def test_plain_titles_are_not_requests(self):
         for text in ("Dune", "La casa", "Prova a prendermi", "Chiamami col tuo nome", "Chi ha incastrato Roger Rabbit",
                      "Come eravamo", "Cerca di capirmi", "Il costo della vita", "La coda del diavolo",
                      "Le vite degli altri", "Voglio la testa di Garcia", "Chi è senza colpa", "Scappa", "L'ultimo bando",
-                     "The Departed", "Fuori orario", "Stato di grazia"):
+                     "L'ultima lezione", "La lezione di piano", "The Departed", "Fuori orario", "Stato di grazia"):
             with self.subTest(text):
                 self.assertIsNone(self.understand(text, library=[]))
 
@@ -10896,10 +10920,82 @@ class TestPhraseFlow(unittest.TestCase):
         self.assertIn("Coda", self.sent[0][0])
         self.assertFalse(os.path.exists(hal.REQUESTS_FILE))
 
-    def test_unknown_phrase_is_searched_then_kept(self):
+    def commands(self):
+        pending = hal.load_requests().get("pending_phrases", {})
+        return [(o["command"], o["arg"]) for entry in pending.values() for o in entry["options"]]
+
+    def test_unknown_phrase_is_kept_and_never_searched(self):
         self.say("raccontami una barzelletta")
-        self.assertIn("Nessun video trovato", self.sent[-1][0])
+        self.assertIn("Non ho capito", self.sent[-1][0])
         self.assertEqual(self.unknown(), ["raccontami una barzelletta"])
+
+    def test_plain_text_never_starts_a_subtitle_search(self):
+        with patch.object(hal, "search_and_offer", side_effect=AssertionError("no subtitle search")):
+            for text in ("ciao", "grazie", "che ore sono?", "consigliami un film", "Dune", "Severance", "Paterson",
+                         "chi ha diretto Dune?", "hai Dune?", "perché non funziona", "the", "la serie Severance",
+                         "scaricami la serie Severance", "scarica", "x" * 200, "una riga\naltra riga"):
+                with self.subTest(text[:30]):
+                    self.sent.clear()
+                    self.say(text)
+                    self.assertEqual(len(self.sent), 1)
+        self.assertTrue(hal.download_queue.empty())
+
+    def test_library_title_offers_what_makes_sense(self):
+        self.say("Dune")
+        self.assertIn("Senza sottotitoli", self.sent[0][0])
+        self.assertEqual(self.commands(), [("/sub", "Dune (2021)"), ("/scarica", "Dune")])
+
+    def test_library_title_with_subtitles_offers_to_align_them(self):
+        open(os.path.join(self.films, "Dune (2021)", "Dune.2021.1080p.it.srt"), "w").close()
+        self.say("chi ha diretto Dune?")
+        self.assertIn("Ha già i sottotitoli", self.sent[0][0])
+        self.assertEqual(self.commands(), [("/sincronizza", "Dune (2021)"), ("/scarica", "Dune")])
+        self.assertEqual(self.unknown(), [])
+
+    def test_own_works_are_never_offered_for_changes(self):
+        with patch.object(hal, "PROTECTED_FOLDERS", ("Dune (2021)",)):
+            self.say("Dune")
+        self.assertIn("non la tocco", self.sent[0][0])
+        self.assertEqual(self.commands(), [])
+
+    def test_one_episode_and_a_missing_one(self):
+        self.say("Severance s01e03")
+        self.assertEqual(self.commands(), [("/sub", "Severance.S01E03")])
+        self.say("Severance s01e09")
+        self.assertIn("Non trovo", self.sent[-1][0])
+
+    def test_part_of_a_title(self):
+        for name in ("Harry Potter e la pietra filosofale (2001)", "Harry Potter e il calice di fuoco (2005)"):
+            os.makedirs(os.path.join(self.films, name))
+            open(os.path.join(self.films, name, f"{name}.mkv"), "w").close()
+        self.say("harry potter")
+        self.assertIn("pietra filosofale", self.sent[0][0])
+        self.assertEqual(self.commands(), [("/sub", "harry potter")])
+        self.sent.clear()
+        with patch.object(hal, "_PHRASE_TITLES_MAX", 1):
+            self.say("harry potter")
+        self.assertIn("più completo", self.sent[0][0])
+        self.assertIsNone(self.sent[0][1])
+
+    def test_unknown_title_can_be_downloaded(self):
+        self.say("Paterson")
+        self.assertEqual(self.commands(), [("/scarica", "Paterson"), ("/aiuto", "")])
+        self.sent.clear()
+        self.say("hai <b>Heat?")
+        self.assertIn("«&lt;b&gt;Heat»", self.sent[0][0])
+
+    def test_small_talk_gets_an_answer_without_buttons(self):
+        for text in ("ciao", "Grazie!", "ok perfetto", "buongiorno HAL"):
+            with self.subTest(text):
+                self.sent.clear()
+                self.say(text)
+                self.assertNotIn("Non ho capito", self.sent[0][0])
+                self.assertIsNone(self.sent[0][1])
+
+    def test_a_secret_is_neither_stored_nor_repeated(self):
+        self.say("la password è Pippo99")
+        self.assertNotIn("Pippo99", self.sent[0][0])
+        self.assertEqual(self.commands(), [])
 
     def test_found_titles_short_texts_and_secrets_are_not_kept(self):
         for text in ("Dune", "barzelletta", "la chiave è sk-abcdefghijklmnopqrstuvwx", "la password è Pippo99"):
@@ -11299,11 +11395,11 @@ class TestPhraseEndToEnd(unittest.TestCase):
 
     def test_titles_commands_and_unknown_sentences_still_work(self):
         self.say("Dune")
-        self.assertIn("già il sub ITA", self.last()["text"])
+        self.assertIn("Ha già i sottotitoli", self.last()["text"])
         self.say("/coda")
         self.assertIn("Coda", self.last()["text"])
         self.say("raccontami una barzelletta")
-        self.assertIn("Nessun video trovato", self.last()["text"])
+        self.assertIn("Non ho capito", self.last()["text"])
         with open(hal.UNKNOWN_PHRASES_FILE) as f:
             self.assertEqual([p["text"] for p in json.load(f)], ["raccontami una barzelletta"])
 
