@@ -252,6 +252,18 @@ Type any text in Telegram to search. Handles dots/underscores in filenames (e.g.
 - **Retries**: archive.org downloads retry on transient 5xx and transport errors with exponential backoff (2 s / 5 s / 10 s — four attempts total). Hard failures (404, 403) fail immediately. YouTube downloads do not retry — yt-dlp already handles its own internal retries.
 - **Errors**: any failure (network, yt-dlp missing, ffmpeg failure, disk full, library not writable) surfaces as a friendly Telegram message — no stack traces. The temp dir is wiped in all paths. After a failed `cerca_grab`, the error card includes an inline `↩️ Cambia fonte` button that reopens the picker so the user can fall back to the other source.
 
+### Plain phrases (`handle_free_text` → `understand_phrase`)
+
+A message with no slash and no link goes to `handle_free_text()` (main thread). `understand_phrase(text, library)` is pure: local regex rules, no LLM, no network. It returns `None` (→ `search_and_offer`, the old behaviour) or `{question, run, options}`.
+
+- **`run: true`** — the command only reads, so it starts at once: `/costi`, `/coda`, `/lista`, `/falliti`, `/stato`, `/aiuto`, `/bandi`, `/regione`, `/copione` (its list), `/sub`.
+- **`run: false`** — the options become buttons (`nl_go:<key>:<i>`, `nl_cancel:<key>`), stored for 2 days in `requests.json → pending_phrases`. A tap removes the entry first, so a second tap does nothing. No options = HAL only asks for the missing title.
+- **Same code path** — `_run_phrase_option` calls the handler from the `COMMANDS` registry. `_PHRASE_COMMANDS` is the closed list of reachable commands; `/reset`, `/ritraduci` and `/pulisci` are not in it because they delete without asking.
+- **Titles** — `library_index()` lists film and series folders. A message that is itself a library title is never read as a request ("CODA", "Trova l'infiltrato"). Library commands get the folder name as query; `SxxEyy` narrows it to one file (an episode that is not there is said, never widened to the series); a year picks between films with the same title. If the title is unknown, HAL says so and offers `/scarica`.
+- **Deleting** needs the whole remaining text to be one library title: "cancella Dune Parte Due" must never offer to delete "Dune". `/cancella` and `/rimuovi` then ask their own confirmation.
+- **Not read** — messages over 160 characters or on several lines.
+- **Learning** — a sentence of 3+ words that is not understood and matches no video is appended to `unknown_phrases.json` (last 200; skipped when it has a 20+ character token or words like password/token/chiave). Never logged.
+
 ### Pasted links (`handle_pasted_link` → `do_link`)
 
 A free-text message containing a link (`http(s)://` or `magnet:`) is not a library search: the main thread replies `🔗 Guardo il link…` and queues a `link` job. The original message casing is kept (URL paths are case-sensitive). Text next to the link is a user hint (`Title`, `Title 1999`, `Title (1999)`) and beats anything read from the page.

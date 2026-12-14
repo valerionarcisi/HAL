@@ -85,6 +85,7 @@ These are non-negotiable. If you are about to do any of these, stop and ask.
 - **Never commit `secrets/` or anything inside it.** The directory holds yt-dlp cookies and any other private credentials, and is `.gitignore`'d. Code references the cookies file via `YT_COOKIES_FILE` (default `/config/secrets/yt_cookies.txt`); the path must remain configurable via env var so dev machines without cookies still work.
 - **Never re-encode video in the `/cerca` pipeline.** The pipeline only **remuxes** (`ffmpeg -c copy`) downloaded sources into MKV. Re-encoding takes minutes-to-hours and CPU we do not have; if a source is unplayable, the bot reports it and the user picks another result.
 - **Never let script PDF text reach the system prompt or run as anything.** `/copione` treats PDFs as untrusted: read only by PyMuPDF in the isolated child process of `extract_pdf_layout` (`python3 -I`, memory/CPU/page/time limits) — never open the source PDF with PyMuPDF in HAL's own process — placed only inside `<segments>` in the user message, model answers validated per id. It runs only after the "Traduci" button with the estimate shown. The Drive refresh token lives only in `GDRIVE_TOKEN_FILE` under `secrets/`; never log it, the OAuth code, or Google's response bodies, and never ask for client secrets in the chat (they go in `.env`). HAL writes on Drive only into the `Traduzioni` subfolder.
+- **Never let a plain phrase start a change without a tap.** `understand_phrase()` uses local rules only (no LLM). Only commands that just read may have `run=True`; `/reset`, `/ritraduci` and `/pulisci` stay out of `_PHRASE_COMMANDS`, and deleting needs the exact library title. A new phrase rule needs its test plus a look at `test_plain_titles_stay_library_searches`.
 - **Never open a pasted link without the safety layer.** Every request a link causes goes through `safe_urlopen` / `check_url_safe` (public http(s) only, re-checked on every redirect, max 5); every file goes through `review_file` before download, into the `.hal-incoming` quarantine, and through `verify_downloaded_video` before the library. Never extract archives, never execute anything downloaded, never log full download URLs (they carry tokens).
 
 ---
@@ -151,13 +152,14 @@ Three stages, each with its own failure mode. Touch with care.
 
 ## 6. State files — locking convention
 
-Three persistent JSON files, each with a specific owner:
+Four persistent JSON files, each with a specific owner:
 
 | File | Owner | Reader | Write trigger |
 |---|---|---|---|
 | `state.json` | Main thread | Both threads | Every 5s (main, for `last_offset`); end of job (queue worker) |
 | `batches.json` | Either thread | Either thread | Discrete moments (job complete, scan notify, button press) |
 | `requests.json` | Either thread | Either thread | New `/scarica` request; "Pronto" notification clears entry |
+| `unknown_phrases.json` | Main thread | Nobody (read by hand) | A sentence HAL did not understand |
 
 ### Rules
 
@@ -184,6 +186,7 @@ python3 -m unittest test_hal.TestParseVideo.test_movie_with_year_in_parens -v  #
 - Tests patch `/config` paths to a temp directory in `setUp` and clean up in `tearDown`. Never leak state across tests.
 - Mock HTTP at `urllib.request.urlopen` level. No real network calls.
 - Mock `ffprobe`/`ffsubsync` subprocess calls. Real binaries do not run during tests.
+- End-to-end: `TestPhraseEndToEnd` drives HAL from the Telegram message to the file on disk through `_FakeInternet` (urlopen-level Telegram, TMDb, Radarr, DeepL, radar DB). It fails on any unexpected network call and on any message Telegram would refuse (broken HTML, text or button data too long). Add a flow there when a feature crosses message → button → queue.
 - New feature → at least one happy-path test and one sad-path test. Five-case minimum on any pure function (happy, edge, boundary, error, default).
 
 ### Pre-commit hook

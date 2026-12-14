@@ -126,6 +126,21 @@ Type `@<bot_username> <text>` in **any** Telegram chat (not just HAL's own) to g
 | `/ita <name [year]>` | — | Shortcut for `/scarica ... --lang ITA`. |
 | `/regista <name>` | `/director` | Look up a director on TMDb and browse their full filmography (features and shorts, each sorted by a Bayesian weighted rating — favors well-established, well-rated films over trending-but-thin-data new releases; the ⭐rating(votes) is shown next to each title), with a checkbox picker (+ separate "select all" for films and for shorts) to batch-request whichever titles you want. Features go through Radarr (same as `/scarica`); shorts almost never have torrent indexer releases, so they're routed to `/cerca`'s archive.org + YouTube search instead. |
 
+### Just ask
+**Plain Italian, no command**: HAL understands simple requests and runs the matching command. It uses local rules only, so it costs no tokens.
+
+| You write | HAL does |
+|---|---|
+| "scaricami Paterson in italiano", "vorrei vedere Paterson" | asks, then `/scarica` |
+| "film di Kaurismäki" | asks, then `/regista` |
+| "i sub di Dune sono fuori tempo" | asks, then `/sincronizza` |
+| "mi servono i sottotitoli inglesi di Dune" | asks, then `/subeng` |
+| "traduci i sottotitoli di Dune" | asks, then `/traduci` (which still shows the cost first) |
+| "cancella Dune" | asks whether you mean the subtitles (`/cancella`) or the film (`/rimuovi`), which then ask for confirmation |
+| "quanto ho speso?", "a che punto sei?", "che film ho?", "che bandi ci sono?", "case di produzione in Toscana" | answers at once |
+
+Anything that changes something waits for your tap. `/reset`, `/ritraduci` and `/pulisci` only work as commands. A message HAL does not recognise is a library search, as before. Sentences it did not understand and that matched no video are kept in `/config/unknown_phrases.json` (last 200, local only), to see which words to teach it next.
+
 ### Paste a link
 **Any link, no command** (pasted or forwarded, Instagram included): HAL reads it (page title and description, the X post, the file list of a file host; Instagram only what is public without login), says in one line what it is ("Post X con un link transfer.it: 7 film…", "Bando Premio Solinas 2027…", "Sito di Indiana Production, casa di produzione…") and shows the destinations as buttons, the likeliest first with ✓: 🎬 Scarica film (`/link`), 📌 Segui bando (`/segui`), 🏠 Aggiungi casa di produzione (`/casa`, asks Walkie Talkie or Non fa ridere unless the note says "per WT"/"NFR"), 📝 Traduci copione (`/copione`, PDFs only), ✖️ Lascia stare. Nothing starts without a tap; words next to the link are used as a hint. Several links → one question each. A PDF sent in the chat gets "Traduci copione" / "Lascia stare". The sorting uses fixed rules first (file hosts, YouTube, torrents, PDFs, bando/house words) and a cheap model (`ROUTER_MODEL`, default `anthropic/claude-haiku-5.5`, about $0.0002 a link) for ordinary pages.
 

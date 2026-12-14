@@ -10606,3 +10606,693 @@ class TestProtectedFolders(unittest.TestCase):
             hal.do_sync("all", {"asked": {}, "downloaded": {}})
             hal.do_cleanup({"asked": {}, "downloaded": {}})
         self.assertTrue(os.path.exists(srt))
+
+
+class TestUnderstandPhrase(unittest.TestCase):
+    """understand_phrase(): plain Italian -> {command, options}, no network and no LLM."""
+
+    @staticmethod
+    def entry(name, kind="film", files=()):
+        return {"name": name, "key": hal._fold(name), "query": name, "kind": kind, "files": list(files)}
+
+    def setUp(self):
+        self.library = [self.entry("Dune"), self.entry("La casa"), self.entry("Casa Howard"),
+                        self.entry("Severance", "series", ["/media/series/Severance/Severance.S01E03.1080p.mkv"])]
+
+    def understand(self, text, library=None):
+        return hal.understand_phrase(text, self.library if library is None else library)
+
+    def commands(self, text, library=None):
+        got = self.understand(text, library)
+        return [(c["command"], c["arg"]) for c in got["options"]] if got else None
+
+    def assertRuns(self, text, command, arg=""):
+        got = self.understand(text)
+        self.assertIsNotNone(got, text)
+        self.assertEqual((got["run"], [(o["command"], o["arg"]) for o in got["options"]]),
+                         (True, [(command, arg)]), text)
+
+    def assertAsks(self, text, *options):
+        got = self.understand(text)
+        self.assertIsNotNone(got, text)
+        self.assertFalse(got["run"], text)
+        self.assertEqual([(o["command"], o["arg"]) for o in got["options"]], list(options), text)
+
+    def test_reads_run_at_once(self):
+        for text, command in (
+            ("quanto ho speso?", "/costi"), ("Quanto mi costi al mese?", "/costi"), ("costi", "/costi"),
+            ("a che punto sei?", "/coda"), ("cosa stai facendo", "/coda"), ("hai finito?", "/coda"),
+            ("che film ho?", "/lista"), ("quali film abbiamo in libreria", "/lista"),
+            ("cosa non ha funzionato?", "/falliti"), ("come va?", "/stato"), ("cosa sai fare?", "/aiuto"),
+            ("che bandi ci sono?", "/bandi"), ("c'è qualche bando buono per il corto?", "/bandi"),
+            ("bandi aperti in Puglia", "/bandi"), ("traduci un copione", "/copione"),
+        ):
+            with self.subTest(text):
+                self.assertRuns(text, command)
+
+    def test_region_questions(self):
+        self.assertRuns("case di produzione in Toscana", "/regione", "toscana")
+        self.assertRuns("conosci qualche produttore in Friuli-Venezia Giulia?", "/regione", "friuli venezia giulia")
+        self.assertRuns("che case ci sono in Valle d'Aosta", "/regione", "valle d'aosta")
+
+    def test_download_requests_ask_first(self):
+        for text in ("scaricami Paterson", "mi trovi Paterson?", "puoi scaricare Paterson", "vorrei vedere Paterson",
+                     "Ehi HAL, riesci a procurarmi Paterson per favore?", "scarica il film Paterson", "cercami Paterson"):
+            with self.subTest(text):
+                self.assertAsks(text, ("/scarica", "Paterson"))
+
+    def test_download_language(self):
+        self.assertAsks("scaricami Paterson in italiano", ("/scarica", "Paterson --lang ITA"))
+        self.assertAsks("trovami Paterson 2016 in inglese, grazie", ("/scarica", "Paterson 2016 --lang ENG"))
+        self.assertAsks("scaricami Paterson in lingua originale", ("/scarica", "Paterson"))
+
+    def test_title_words_survive(self):
+        self.assertAsks("scarica Ciao maschio", ("/scarica", "Ciao maschio"))
+        self.assertAsks("scarica Il ritorno di Casanova", ("/scarica", "Il ritorno di Casanova"))
+        self.assertAsks("scarica La mia Africa", ("/scarica", "La mia Africa"))
+
+    def test_download_says_when_already_in_library(self):
+        self.assertIn("già in libreria", self.understand("scaricami Dune")["question"])
+        self.assertNotIn("già in libreria", self.understand("scaricami Dune Parte Due")["question"])
+
+    def test_series_are_not_offered_as_films(self):
+        self.assertRuns("trovami la serie Severance", "/sub", "Severance")
+
+    def test_director(self):
+        self.assertAsks("film di Kaurismäki", ("/regista", "Kaurismäki"))
+        self.assertAsks("che film ha diretto Alice Rohrwacher?", ("/regista", "Alice Rohrwacher"))
+        self.assertAsks("scaricami i film di Kaurismäki", ("/regista", "Kaurismäki"))
+
+    def test_sync(self):
+        for text in ("i sub di Dune sono fuori tempo", "Dune ha i sottotitoli sfasati", "sincronizza Dune",
+                     "sistema i sottotitoli di Dune", "i sottotitoli di Dune sono in ritardo"):
+            with self.subTest(text):
+                self.assertAsks(text, ("/sincronizza", "Dune"))
+
+    def test_english_translate_and_italian_subs(self):
+        self.assertAsks("mi servono i sottotitoli in inglese per La casa", ("/subeng", "La casa"))
+        self.assertAsks("traduci i sottotitoli di Dune", ("/traduci", "Dune"))
+        self.assertIn("costo", self.understand("traduci Dune")["question"])
+        self.assertRuns("mancano i sottotitoli a Casa Howard", "/sub", "Casa Howard")
+        self.assertRuns("ho Dune?", "/sub", "Dune")
+
+    def test_one_episode(self):
+        self.assertAsks("i sub di Severance S01E03 sono sfasati", ("/sincronizza", "Severance.S01E03.1080p"))
+
+    def test_missing_episode_never_becomes_the_whole_series(self):
+        for text in ("i sub di Severance S01E09 sono sfasati", "cancella i sottotitoli di Severance S01E09",
+                     "i sottotitoli di Severance s01e09 non vanno bene"):
+            with self.subTest(text):
+                got = self.understand(text)
+                self.assertEqual(got["options"], [])
+                self.assertIn("S01E09", got["question"])
+
+    def test_delete_asks_what(self):
+        self.assertAsks("cancella Dune", ("/cancella", "Dune"), ("/rimuovi", "Dune"))
+        self.assertAsks("puoi eliminare i sottotitoli di Dune?", ("/cancella", "Dune"))
+        self.assertAsks("elimina Severance", ("/cancella", "Severance"))  # /rimuovi is for films only
+
+    def test_delete_needs_exactly_one_known_title(self):
+        for text in ("cancella Dune e La casa", "cancella Dune Parte Due", "cancella tutti i sottotitoli tranne Dune"):
+            with self.subTest(text):
+                got = self.understand(text)
+                self.assertEqual(got["options"], [])
+                self.assertIn("un titolo solo", got["question"])
+        self.assertIsNone(self.understand("cancella Paterson"))
+        self.assertIsNone(self.understand("non cancellare Dune"))
+        for text in ("togli il film Dune dalla libreria", "cancella Dune per favore", "butta via Dune"):
+            with self.subTest(text):
+                self.assertAsks(text, ("/cancella", "Dune"), ("/rimuovi", "Dune"))
+
+    def test_year_picks_between_films_with_the_same_title(self):
+        library = [{**self.entry("Dune"), "query": "Dune (1984)"}, {**self.entry("Dune"), "query": "Dune (2021)"}]
+        self.assertEqual(self.commands("cancella Dune 2021", library),
+                         [("/cancella", "Dune (2021)"), ("/rimuovi", "Dune (2021)")])
+        self.assertEqual(self.commands("sincronizza Dune", library), [("/sincronizza", "Dune")])
+
+    def test_bad_subtitles_offer_both_fixes(self):
+        self.assertAsks("i sottotitoli di Dune non vanno bene", ("/sincronizza", "Dune"), ("/cancella", "Dune"))
+        self.assertAsks("i sub di Dune sono sbagliati", ("/sincronizza", "Dune"), ("/cancella", "Dune"))
+
+    def test_more_ways_to_ask(self):
+        self.assertAsks("mi scaricheresti Paterson?", ("/scarica", "Paterson"))
+        self.assertAsks("scarica subito Paterson", ("/scarica", "Paterson"))
+        self.assertAsks("mi piacerebbe vedere Paterson", ("/scarica", "Paterson"))
+        self.assertAsks("l'ultimo film di Sorrentino", ("/regista", "Sorrentino"))
+        self.assertAsks("mi scarichi l'ultimo di Guadagnino", ("/regista", "Guadagnino"))
+        self.assertAsks("Dune è fuori sync", ("/sincronizza", "Dune"))
+        self.assertAsks("sincronizza tutto", ("/sincronizza", "all"))
+
+    def test_download_without_a_title(self):
+        self.assertEqual(self.understand("scarica il film")["options"], [])
+        self.assertIsNone(self.understand("vorrei vedere qualcosa di leggero"))
+
+    def test_library_action_on_a_missing_title(self):
+        got = self.understand("sincronizza i sottotitoli di Paterson")
+        self.assertIn("Paterson", got["question"])
+        self.assertEqual([o["command"] for o in got["options"]], ["/scarica"])
+
+    def test_library_action_without_a_title(self):
+        got = self.understand("i sottotitoli sono sfasati")
+        self.assertEqual(got["options"], [])
+        self.assertIn("Di quale", got["question"])
+
+    def test_dangerous_commands_are_never_proposed(self):
+        for text in ("resetta tutto", "azzera la cache", "ritraduci Dune", "cancella tutto", "pulisci tutto"):
+            with self.subTest(text):
+                got = self.commands(text) or []
+                self.assertFalse({c for c, _ in got} & {"/reset", "/ritraduci", "/pulisci", "/rimuovi", "/cancella"})
+
+    def test_plain_titles_stay_library_searches(self):
+        for text in ("Dune", "La casa", "Prova a prendermi", "Chiamami col tuo nome", "Chi ha incastrato Roger Rabbit",
+                     "Come eravamo", "Cerca di capirmi", "Il costo della vita", "La coda del diavolo",
+                     "Le vite degli altri", "Voglio la testa di Garcia", "Chi è senza colpa", "Scappa", "L'ultimo bando",
+                     "The Departed", "Fuori orario", "Stato di grazia"):
+            with self.subTest(text):
+                self.assertIsNone(self.understand(text, library=[]))
+
+    def test_library_title_beats_the_request(self):
+        library = [self.entry("CODA"), self.entry("Trova l'infiltrato"), self.entry("Togli le mani dal mio amico")]
+        for text in ("coda", "trova l'infiltrato", "togli le mani"):
+            with self.subTest(text):
+                self.assertIsNone(self.understand(text, library))
+
+    def test_long_or_multiline_text_is_left_alone(self):
+        self.assertIsNone(self.understand("scarica " + "x" * 200))
+        self.assertIsNone(self.understand("scarica Dune\nscarica Heat"))
+        self.assertIsNone(self.understand(""))
+
+    def test_question_escapes_html(self):
+        self.assertNotIn("<i>", self.understand("scaricami <i>x")["question"])
+
+    def test_every_command_exists(self):
+        for spec in hal._PHRASE_COMMANDS:
+            self.assertIsNotNone(hal._find_command(spec), spec)
+
+
+class TestPhraseFlow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.films, self.series = os.path.join(self.tmp, "films"), os.path.join(self.tmp, "series")
+        for path in (os.path.join(self.films, "Dune (2021)", "Dune.2021.1080p.mkv"),
+                     os.path.join(self.series, "Severance", "Season 1", "Severance.S01E03.mkv")):
+            os.makedirs(os.path.dirname(path))
+            open(path, "w").close()
+        self.sent, self.edited = [], []
+        patches = [
+            patch.object(hal, "FILMS_PATH", self.films), patch.object(hal, "SERIES_PATH", self.series),
+            patch.object(hal, "REQUESTS_FILE", os.path.join(self.tmp, "requests.json")),
+            patch.object(hal, "UNKNOWN_PHRASES_FILE", os.path.join(self.tmp, "unknown_phrases.json")),
+            patch.object(hal, "tg_send", side_effect=self._send),
+            patch.object(hal, "tg_edit_message", side_effect=lambda *a, **k: self.edited.append((a, k))),
+            patch.object(hal, "tg_answer_callback"),
+            patch.object(hal, "save_state"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self._drain()
+        self.addCleanup(self._drain)
+
+    @staticmethod
+    def _drain():
+        while not hal.download_queue.empty():
+            hal.download_queue.get_nowait()
+
+    def _send(self, text, reply_markup=None, **k):
+        self.sent.append((text, reply_markup))
+        return {"ok": True, "result": {"message_id": 5}}
+
+    def poll(self, **update):
+        with patch.object(hal, "tg_get_updates", return_value=[{"update_id": 1, **update}]):
+            hal.process_callbacks({"last_offset": 0, "asked": {}, "downloaded": {}}, set())
+
+    def say(self, text):
+        self.poll(message={"message_id": 4, "chat": {"id": int(hal.TELEGRAM_CHAT_ID)}, "text": text})
+
+    def tap(self, index=0):
+        data = self.sent[0][1]["inline_keyboard"][index][0]["callback_data"]
+        self.assertLessEqual(len(data), 64)
+        self.poll(callback_query={"id": "cb", "data": data, "message": {"message_id": 5}})
+
+    def unknown(self):
+        if not os.path.exists(hal.UNKNOWN_PHRASES_FILE):
+            return []
+        with open(hal.UNKNOWN_PHRASES_FILE) as f:
+            return [p["text"] for p in json.load(f)]
+
+    def test_library_index(self):
+        by_name = {e["name"]: e for e in hal.library_index()}
+        self.assertEqual((by_name["Dune"]["query"], by_name["Dune"]["kind"]), ("Dune (2021)", "film"))
+        self.assertEqual(by_name["Severance"]["kind"], "series")
+
+    def test_nothing_starts_before_the_tap(self):
+        self.say("i sub di Dune sono fuori tempo")
+        self.assertTrue(hal.download_queue.empty())
+        self.assertIn("Dune", self.sent[0][0])
+        self.tap()
+        self.assertEqual(hal.download_queue.get_nowait(), {"type": "sync", "query": "Dune (2021)", "msg_id": 5})
+        self.tap()  # a second tap on the same button does nothing
+        self.assertTrue(hal.download_queue.empty())
+
+    def test_cancel(self):
+        self.say("i sub di Dune sono fuori tempo")
+        self.tap(-1)
+        self.assertTrue(hal.download_queue.empty())
+        self.assertIn("lascio stare", self.edited[-1][0][1])
+
+    def test_delete_still_asks_for_the_final_confirmation(self):
+        self.say("cancella Dune")
+        self.tap(1)
+        self.assertIn("Eliminare questo film?", self.sent[-1][0])
+        self.assertTrue(os.path.exists(os.path.join(self.films, "Dune (2021)", "Dune.2021.1080p.mkv")))
+
+    def test_read_runs_its_command(self):
+        self.say("cosa stai facendo?")
+        self.assertIn("Coda", self.sent[0][0])
+        self.assertFalse(os.path.exists(hal.REQUESTS_FILE))
+
+    def test_unknown_phrase_is_searched_then_kept(self):
+        self.say("raccontami una barzelletta")
+        self.assertIn("Nessun video trovato", self.sent[-1][0])
+        self.assertEqual(self.unknown(), ["raccontami una barzelletta"])
+
+    def test_found_titles_short_texts_and_secrets_are_not_kept(self):
+        for text in ("Dune", "barzelletta", "la chiave è sk-abcdefghijklmnopqrstuvwx", "la password è Pippo99"):
+            self.say(text)
+        self.assertEqual(self.unknown(), [])
+
+    def test_unknown_phrases_are_capped(self):
+        for i in range(hal.UNKNOWN_PHRASES_MAX + 5):
+            hal.remember_unknown_phrase(f"frase strana numero {i}")
+        self.assertEqual(len(self.unknown()), hal.UNKNOWN_PHRASES_MAX)
+
+    def test_unwritable_unknown_file_never_breaks_the_poll(self):
+        with patch.object(hal, "UNKNOWN_PHRASES_FILE", "/nonexistent/dir/x.json"):
+            hal.remember_unknown_phrase("una frase qualsiasi qui")
+
+    def test_callback_for_an_expired_request(self):
+        hal.handle_phrase_callback("nl_go", "gone:0", "cb", 5, {}, set())
+        self.assertTrue(hal.download_queue.empty())
+
+
+class _FakeInternet:
+    """Telegram, TMDb, Radarr, DeepL and the radar DB behind urllib's urlopen.
+
+    Telegram behaves like the real one where it matters: it keeps the chat,
+    honours the getUpdates offset, and refuses broken HTML, texts over 4096
+    characters and callback data over 64 bytes. Any other address is recorded
+    in `unexpected` and refused, so a test also proves what was NOT called."""
+
+    _TAGS = {"b", "strong", "i", "em", "u", "s", "code", "pre", "a", "blockquote"}
+
+    def __init__(self):
+        self.updates, self.chat, self.rejected, self.calls, self.unexpected = [], {}, [], [], []
+        self.answers = []
+        self._next_update, self._next_message = 1, 100
+
+    # --- what the user does and sees -------------------------------------------------
+
+    def user_says(self, text):
+        self._push({"message": {"message_id": self._new_id(), "chat": {"id": int(hal.TELEGRAM_CHAT_ID)}, "text": text}})
+
+    def user_taps(self, message_id, data):
+        self._push({"callback_query": {"id": f"cb{self._next_update}-{id(self)}", "data": data,
+                                       "message": {"message_id": message_id}}})
+
+    def _push(self, update):
+        self.updates.append({"update_id": self._next_update, **update})
+        self._next_update += 1
+
+    def _new_id(self):
+        self._next_message += 1
+        return self._next_message
+
+    # --- HTTP ------------------------------------------------------------------------
+
+    def urlopen(self, req, timeout=None, **_):
+        url = req if isinstance(req, str) else req.full_url
+        data = None if isinstance(req, str) else req.data
+        method = "GET" if isinstance(req, str) else req.get_method()
+        parts = urllib.parse.urlsplit(url)
+        body = json.loads(data.decode()) if data else {}
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        handler = {"api.telegram.org": self._telegram, "api.themoviedb.org": self._tmdb, "radarr.test": self._radarr,
+                   "api-free.deepl.com": self._deepl, "radar.test": self._turso}.get(parts.hostname)
+        if not handler:
+            self.unexpected.append(f"{method} {parts.hostname}{parts.path}")
+            raise urllib.error.URLError("not part of this test")
+        if parts.hostname != "api.telegram.org":
+            self.calls.append((method, parts.hostname + parts.path, query, body))
+        answer = handler(method, parts.path, query, body)
+        if answer is None:
+            self.unexpected.append(f"{method} {parts.hostname}{parts.path}")
+            raise urllib.error.HTTPError(url, 404, "not found", {}, io.BytesIO(b""))
+        return _FakeResponse(json.dumps(answer).encode())
+
+    def called(self, host):
+        return [c for c in self.calls if c[1].startswith(host)]
+
+    def _telegram(self, method, path, query, body):
+        name = path.rsplit("/", 1)[1]
+        if name == "getUpdates":
+            return {"ok": True, "result": [u for u in self.updates if u["update_id"] >= body.get("offset", 0)]}
+        if name == "answerCallbackQuery":
+            self.answers.append(body.get("text", ""))
+            return {"ok": True, "result": True}
+        if name in ("sendMessage", "editMessageText"):
+            problem = self._problem(body)
+            if not problem and name == "editMessageText" and body["message_id"] not in self.chat:
+                problem = "message to edit not found"
+            if problem:
+                self.rejected.append((problem, body.get("text")))
+                raise urllib.error.HTTPError(path, 400, problem, {}, io.BytesIO(b""))
+            message_id = body.get("message_id") or self._new_id()
+            buttons = [b for row in (body.get("reply_markup") or {}).get("inline_keyboard", []) for b in row]
+            self.chat[message_id] = {"text": body["text"], "buttons": buttons}
+            return {"ok": True, "result": {"message_id": message_id}}
+        return None
+
+    def _problem(self, body):
+        text = body.get("text") or ""
+        if not text.strip():
+            return "message text is empty"
+        open_tags = []
+        if body.get("parse_mode") == "HTML":
+            for closing, tag in re.findall(r"<(/?)([a-z]*)[^>]*>?", text):
+                if tag not in self._TAGS:
+                    return f"unsupported tag <{closing}{tag}>"
+                if not closing:
+                    open_tags.append(tag)
+                elif not open_tags or open_tags.pop() != tag:
+                    return f"unexpected end tag </{tag}>"
+            text = re.sub(r"<[^>]+>", "", text)
+        if open_tags:
+            return f"tag <{open_tags[-1]}> never closed"
+        if len(text.encode("utf-16-le")) // 2 > 4096:
+            return "message is too long"
+        for row in (body.get("reply_markup") or {}).get("inline_keyboard", []):
+            for button in row:
+                if not 1 <= len(button["callback_data"].encode()) <= 64:
+                    return "BUTTON_DATA_INVALID"
+        return None
+
+    FILM = {"id": 370755, "title": "Paterson", "original_title": "Paterson", "release_date": "2016-11-17",
+            "original_language": "en", "overview": "", "poster_path": None}
+
+    def _tmdb(self, method, path, query, body):
+        if path.endswith("/search/movie"):
+            found = query["query"].lower() == "paterson"
+            return {"results": [self.FILM] if found else []}
+        if path.endswith("/credits"):
+            return {"crew": [{"job": "Director", "name": "Jim Jarmusch"}]}
+        if path.endswith(f"/movie/{self.FILM['id']}"):
+            return {**self.FILM, "runtime": 118}
+        return None
+
+    def _radarr(self, method, path, query, body):
+        route = (method, path.replace("/api/v3", ""))
+        return {
+            ("GET", "/movie"): [],
+            ("GET", "/movie/lookup/tmdb"): {"title": "Paterson", "year": 2016, "titleSlug": "paterson", "images": []},
+            ("GET", "/rootFolder"): [{"path": "/media/films"}],
+            ("GET", "/qualityprofile"): [{"id": 1, "name": "HD"}],
+            ("POST", "/movie"): {"id": 9},
+            ("GET", "/release"): [
+                {"guid": "g-ita", "indexerId": 3, "indexer": "Idx", "title": "Paterson.2016.ITA.1080p.BluRay",
+                 "size": 8 * 1024 ** 3, "seeders": 12, "leechers": 1, "quality": {"quality": {"name": "Bluray-1080p"}},
+                 "languages": [{"id": 5, "name": "Italian"}], "rejections": []},
+                {"guid": "g-eng", "indexerId": 3, "indexer": "Idx", "title": "Paterson.2016.1080p.BluRay",
+                 "size": 8 * 1024 ** 3, "seeders": 90, "leechers": 1, "quality": {"quality": {"name": "Bluray-1080p"}},
+                 "languages": [{"id": 1, "name": "English"}], "rejections": []}],
+            ("POST", "/release"): {"ok": True},
+        }.get(route)
+
+    def _deepl(self, method, path, query, body):
+        if path == "/v2/usage":  # free: how much of the monthly quota is left
+            return {"character_count": 1000, "character_limit": 500000}
+        return {"translations": [{"text": f"IT: {t}"} for t in body["text"]]}
+
+    def _turso(self, method, path, query, body):
+        return {"results": [{"type": "ok", "response": {}}]}
+
+
+class TestPhraseEndToEnd(unittest.TestCase):
+    """From the words typed on Telegram to the effect on disk or on the other
+    services. HAL's own code is never patched: only the network, ffsubsync /
+    ffprobe and the paths are fake. State, batches and requests are real files."""
+
+    SRT = "1\n00:00:01,000 --> 00:00:02,000\nHello there\n"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        config, self.films, self.series = (os.path.join(self.tmp, d) for d in ("config", "films", "series"))
+        for path in (config, self.films, self.series):
+            os.makedirs(path)
+        self.net = _FakeInternet()
+        self.synced = []
+        overrides = {
+            "FILMS_PATH": self.films, "SERIES_PATH": self.series,
+            "STATE_FILE": os.path.join(config, "state.json"), "BATCHES_FILE": os.path.join(config, "batches.json"),
+            "REQUESTS_FILE": os.path.join(config, "requests.json"),
+            "AUDIO_CACHE_FILE": os.path.join(config, "release_audio_cache.json"),
+            "UNKNOWN_PHRASES_FILE": os.path.join(config, "unknown_phrases.json"),
+            "RADARR_URL": "http://radarr.test", "RADARR_API_KEY": "k", "RADARR_ROOT_FOLDER": "",
+            "RADARR_QUALITY_PROFILE": "", "TMDB_API_KEY": "k", "CLAUDE_API_KEY": "",
+            "DEEPL_API_KEY": "k:fx", "DEEPL_API_URL": "https://api-free.deepl.com/v2/translate",
+            "TURSO_DATABASE_URL": "libsql://radar.test", "TURSO_AUTH_TOKEN": "t",
+        }
+        patches = [patch.object(hal, name, value) for name, value in overrides.items()]
+        patches += [patch("urllib.request.urlopen", side_effect=self.net.urlopen),
+                    patch("os.system", side_effect=self._ffsubsync),
+                    patch("subprocess.run", side_effect=FileNotFoundError("no binaries in tests")),
+                    patch("time.sleep")]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self._empty_queue()
+        self.addCleanup(self._empty_queue)
+        self.dune = self.add_video("films", "Dune (2021)", "Dune.2021.1080p.mkv", it="Ciao", en="Hello there")
+        self.restart()
+
+    def tearDown(self):
+        self.assertEqual(self.net.unexpected, [], "HAL called something this flow should not touch")
+        self.assertEqual(self.net.rejected, [], "Telegram would have refused a message")
+
+    # --- the world ---------------------------------------------------------------------
+
+    @staticmethod
+    def _empty_queue():
+        while not hal.download_queue.empty():
+            hal.download_queue.get_nowait()
+
+    def add_video(self, kind, folder, filename, it=None, en=None):
+        path = os.path.join(self.films if kind == "films" else self.series, folder, filename)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"\0" * 1024)
+        for suffix, words in ((".it.srt", it), (".en.srt", en)):
+            if words:
+                with open(os.path.splitext(path)[0] + suffix, "w") as f:
+                    f.write(self.SRT.replace("Hello there", words))
+        return path
+
+    def sub(self, video, lang):
+        path = os.path.splitext(video)[0] + f".{lang}.srt"
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return f.read()
+
+    def _ffsubsync(self, command):
+        source, target, log_file = re.search(r'-i "(.+?)" -o "(.+?)".* > "(.+?)"', command).groups()
+        with open(source) as f, open(target, "w") as out:
+            out.write(f.read().replace("00:00:01,000", "00:00:01,500"))
+        with open(log_file, "w") as f:
+            f.write("score: 1200.0\noffset seconds: 0.500\nframerate scale factor: 1.000\n")
+        self.synced.append(os.path.basename(source))
+        return 0
+
+    # --- the conversation --------------------------------------------------------------
+
+    def restart(self):
+        """A container restart: everything HAL still knows comes from its files."""
+        self.state = hal.load_state()
+
+    def poll(self):
+        hal.process_callbacks(self.state, set())
+
+    def work(self):
+        """What the queue worker does, one job at a time, with its own copy of the state."""
+        while not hal.download_queue.empty():
+            hal._process_queue_job(hal.download_queue.get_nowait(), hal.load_state())
+
+    def say(self, text):
+        self.net.user_says(text)
+        self.poll()
+
+    def last(self):
+        return self.net.chat[max(self.net.chat)]
+
+    def buttons(self):
+        return [b["text"] for b in self.last()["buttons"]]
+
+    def tap(self, label):
+        """Press the newest button whose text contains `label`, as it is in the chat now."""
+        for message_id in sorted(self.net.chat, reverse=True):
+            for button in self.net.chat[message_id]["buttons"]:
+                if label in button["text"]:
+                    self.net.user_taps(message_id, button["callback_data"])
+                    return self.poll()
+        self.fail(f"no button «{label}» in {self.net.chat}")
+
+    # --- the flows ---------------------------------------------------------------------
+
+    def test_sync_from_phrase_to_file(self):
+        self.say("i sub di Dune sono fuori tempo")
+        self.work()
+        self.assertEqual(self.synced, [])  # only a question so far
+        self.tap("riallinea")
+        self.work()
+        self.assertCountEqual(self.synced, ["Dune.2021.1080p.it.srt", "Dune.2021.1080p.en.srt"])
+        self.assertIn("00:00:01,500", self.sub(self.dune, "it"))
+        self.assertIn("Sync completato", self.last()["text"])
+
+    def test_sync_of_one_episode_leaves_the_others_alone(self):
+        first = self.add_video("series", "Severance/Season 1", "Severance.S01E01.mkv", it="uno")
+        third = self.add_video("series", "Severance/Season 1", "Severance.S01E03.mkv", it="tre")
+        self.say("i sottotitoli di Severance s01e03 sono sfasati")
+        self.tap("riallinea")
+        self.work()
+        self.assertEqual(self.synced, ["Severance.S01E03.it.srt"])
+        self.assertIn("00:00:01,000", self.sub(first, "it"))
+        self.assertIn("00:00:01,500", self.sub(third, "it"))
+
+    def test_film_request_reaches_radarr_with_the_chosen_release(self):
+        self.say("scaricami Paterson in italiano")
+        self.work()
+        self.assertEqual(self.net.calls, [])  # nothing searched before the tap
+        self.tap("cercalo")
+        self.work()
+        self.assertIn("Jim Jarmusch", self.buttons()[0])
+        self.tap("Paterson (2016)")
+        self.assertFalse([b for b in self.buttons() if "ENG" in b], "only Italian releases were asked for")
+        self.tap("ITA")
+        self.assertEqual([c for c in self.net.called("radarr.test") if c[:2] == ("POST", "radarr.test/api/v3/release")], [])
+        self.tap("Conferma grab")
+        grabs = [c[3] for c in self.net.called("radarr.test") if c[:2] == ("POST", "radarr.test/api/v3/release")]
+        self.assertEqual(grabs, [{"guid": "g-ita", "indexerId": 3}])
+        added = next(c[3] for c in self.net.called("radarr.test") if c[:2] == ("POST", "radarr.test/api/v3/movie"))
+        self.assertFalse(added["addOptions"]["searchForMovie"])
+        self.assertIn("in download", self.last()["text"])
+        self.assertIn("download:370755", hal.load_requests()["pending_radarr"])
+
+    def test_translation_pays_only_after_the_price(self):
+        film = self.add_video("films", "Paterson (2016)", "Paterson.2016.mkv", en="Hello there")
+        self.say("traduci i sottotitoli di Paterson")
+        self.tap("prepara")
+        self.work()
+        self.assertEqual(self.net.called("api-free.deepl.com/v2/translate"), [])
+        self.assertIn("€", " ".join(self.buttons()))
+        self.assertIsNone(self.sub(film, "it"))
+        self.tap("Traduci in italiano")
+        self.work()
+        self.assertEqual(len(self.net.called("api-free.deepl.com/v2/translate")), 1)
+        self.assertIn("IT: Hello there", self.sub(film, "it"))
+
+    def test_delete_the_subtitles_only(self):
+        self.say("cancella i sottotitoli di Dune")
+        self.assertEqual(self.buttons(), ["🗑 Solo i sottotitoli", "✖️ Lascia stare"])
+        self.tap("Solo i sottotitoli")
+        self.assertIsNotNone(self.sub(self.dune, "it"))  # the command asks again
+        self.tap("Cancella e ricerca")
+        self.assertIsNone(self.sub(self.dune, "it"))
+        self.assertIsNone(self.sub(self.dune, "en"))
+        self.assertTrue(os.path.exists(self.dune))
+        self.assertEqual(hal.download_queue.qsize(), 1)  # searched again
+
+    def test_delete_the_film_needs_two_taps(self):
+        other = self.add_video("films", "Dune Parte Due (2024)", "Dune.Parte.Due.2024.mkv")
+        self.say("cancella Dune 2021")
+        self.tap("Il film dal disco")
+        self.assertTrue(os.path.exists(self.dune))
+        self.tap("Elimina definitivamente")
+        self.assertFalse(os.path.exists(os.path.dirname(self.dune)))
+        self.assertTrue(os.path.exists(other))
+
+    def test_an_inexact_title_offers_nothing_to_delete(self):
+        for phrase in ("cancella Dune Parte Due", "cancella Dune e Paterson"):
+            with self.subTest(phrase):
+                self.say(phrase)
+                self.assertEqual(self.buttons(), [])
+        self.assertTrue(os.path.exists(self.dune))
+        self.assertIsNotNone(self.sub(self.dune, "it"))
+
+    def test_changing_your_mind_changes_nothing(self):
+        for phrase in ("cancella Dune", "i sub di Dune sono fuori tempo", "scaricami Paterson", "film di Jarmusch"):
+            with self.subTest(phrase):
+                self.say(phrase)
+                self.tap("Lascia stare")
+                self.work()
+                self.assertIn("lascio stare", self.last()["text"])
+                self.assertEqual(self.last()["buttons"], [])
+        self.assertEqual((self.net.calls, self.synced), ([], []))
+        self.assertIn("Ciao", self.sub(self.dune, "it"))
+
+    def test_question_survives_a_restart(self):
+        self.say("i sub di Dune sono fuori tempo")
+        self.restart()
+        self.tap("riallinea")
+        self.work()
+        self.assertEqual(len(self.synced), 2)
+
+    def test_double_tap_runs_once(self):
+        self.say("i sub di Dune sono fuori tempo")
+        question = max(self.net.chat)
+        data = self.last()["buttons"][0]["callback_data"]
+        self.net.user_taps(question, data)
+        self.net.user_taps(question, data)
+        self.poll()
+        self.assertEqual(hal.download_queue.qsize(), 1)
+        self.assertIn("scaduta", self.net.answers[-1])
+
+    def test_radar_questions_only_queue_a_request(self):
+        self.say("che bandi ci sono?")
+        self.say("case di produzione in Toscana")
+        statements = [c[3]["requests"][0]["stmt"] for c in self.net.called("radar.test")]
+        self.assertEqual([s["args"][0]["value"] for s in statements], ["calls_calendar", "toscana"])
+        self.assertTrue(all(s["sql"].startswith("INSERT INTO radar_requests") for s in statements))
+
+    def test_questions_are_answered_without_the_network(self):
+        for phrase, expected in (("quanto ho speso?", "DeepL"), ("a che punto sei?", "Coda"), ("che film ho?", "Dune"),
+                                 ("come va?", "Stato"), ("cosa sai fare?", "comandi")):
+            with self.subTest(phrase):
+                self.say(phrase)
+                self.assertIn(expected, self.last()["text"])
+        self.assertEqual(self.net.calls, [])
+        self.assertTrue(hal.download_queue.empty())
+
+    def test_titles_commands_and_unknown_sentences_still_work(self):
+        self.say("Dune")
+        self.assertIn("già il sub ITA", self.last()["text"])
+        self.say("/coda")
+        self.assertIn("Coda", self.last()["text"])
+        self.say("raccontami una barzelletta")
+        self.assertIn("Nessun video trovato", self.last()["text"])
+        with open(hal.UNKNOWN_PHRASES_FILE) as f:
+            self.assertEqual([p["text"] for p in json.load(f)], ["raccontami una barzelletta"])
+
+    def test_odd_characters_never_break_a_message(self):
+        for phrase in ("scaricami <b>Paterson", "film di Tom & Jerry <3", "i sub di <Boh> sono fuori tempo",
+                       "raccontami <una> barzelletta & basta"):
+            with self.subTest(phrase):
+                before = max(self.net.chat, default=0)
+                self.say(phrase)
+                self.assertGreater(max(self.net.chat), before)
+
+    def test_other_chats_are_ignored(self):
+        self.net._push({"message": {"message_id": 1, "chat": {"id": 999}, "text": "cancella Dune"}})
+        self.poll()
+        self.assertEqual(self.net.chat, {})
