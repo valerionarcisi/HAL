@@ -30,6 +30,7 @@ import urllib.error
 import urllib.parse
 import zipfile
 import io
+import difflib
 import html
 import html.parser
 import ipaddress
@@ -12917,6 +12918,11 @@ def propose_for_text(text, library):
                           ("/scarica", title, "🎬 Sì, cercalo"), ("/aiuto", "", "❓ Cosa sai fare")), False
 
 
+def _said(word, words):
+    """`word` is among `words`, one typing slip allowed in a long one ("novelle" for "nouvelle")."""
+    return word in words or (len(word) >= 6 and bool(difflib.get_close_matches(word, words, 1, 0.88)))
+
+
 def _call_phrase(folded, library, calls):
     """A phrase about a call the radar follows, or None. Asking runs at once; stopping its reminders takes a tap."""
     if calls and _PHRASE_CALL_LIST_RE.search(folded):
@@ -12929,8 +12935,8 @@ def _call_phrase(folded, library, calls):
     for title in calls:
         head = _fold(re.split(r"\s[–—-]\s", title)[0])
         words = {w for w in _fold(title).split() if len(w) > 3 and not w.isdigit()} - _CALL_COMMON_WORDS
-        if words & said:
-            named[title] = {w for w in head.split() if not w.isdigit()} - _CALL_COMMON_WORDS
+        if any(_said(w, said) for w in words):
+            named[title] = {w for w in head.split() if not w.isdigit()} - _CALL_COMMON_WORDS - {"vol"}
     if not named or "film" in said:
         return None
     if len(named) > 1:
@@ -12942,7 +12948,8 @@ def _call_phrase(folded, library, calls):
         return _phrase_result(f"Smetto di ricordarti {shown}?", ("/segui", f"lascia {title}", "✋ Sì, smetti"))
     if _PHRASE_CALL_SENT_RE.search(folded) and not _PHRASE_CALL_NOT_SENT_RE.search(folded):
         return _phrase_result(f"Hai inviato {shown}? Tolgo i promemoria rimasti.", ("/segui", f"inviato {title}", "✅ Sì, inviato"))
-    if said - {"il", "la", "premio", "bando"} == name or _PHRASE_CALL_ASK_RE.search(folded):
+    bare = said - {"il", "la", "premio", "bando"}
+    if (len(bare) == len(name) and all(_said(w, bare) for w in name)) or _PHRASE_CALL_ASK_RE.search(folded):
         return _phrase_run("/segui", f"info {title}")
     return None
 

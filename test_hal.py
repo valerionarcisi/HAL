@@ -10883,6 +10883,13 @@ class TestUnderstandPhrase(unittest.TestCase):
             with self.subTest(text):
                 self.assertEqual(self.about_calls(text), (True, [("/segui", f"info {title}")]))
 
+    def test_a_misspelled_call_is_still_recognised(self):
+        with patch.object(self, "CALLS", self.CALLS + ["Nouvelle Bug Vol. 6"]):
+            for text in ("dimmi di più su Novelle Bug", "novelle bug", "quanto costa nouvele bug?"):
+                with self.subTest(text):
+                    self.assertEqual(self.about_calls(text), (True, [("/segui", "info Nouvelle Bug Vol. 6")]))
+            self.assertIsNone(self.about_calls("novella"))
+
     def test_the_list_of_followed_calls(self):
         for text in ("che bandi stai seguendo?", "quali bandi segui per me", "che bandi mi stai ricordando"):
             with self.subTest(text):
