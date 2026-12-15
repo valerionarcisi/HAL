@@ -9927,8 +9927,13 @@ def parse_house_args(arg):
 
 
 def turso_execute(sql, args, timeout=10):
-    """Run one statement on the radar engine's Turso DB through its HTTP pipeline API.
-    Returns (True, None) or (False, error_kind) with error_kind in
+    """Run one statement on the radar engine's Turso DB. Returns (True, None) or (False, error_kind)."""
+    result, err = _turso_request(sql, args, timeout)
+    return result is not None, err
+
+
+def _turso_request(sql, args, timeout):
+    """One statement through the HTTP pipeline API: (result, None) or (None, error_kind) with error_kind in
     unauthorized | timeout | unavailable. Neither the token nor the response body is logged."""
     base = TURSO_DATABASE_URL.replace("libsql://", "https://").rstrip("/")
     payload = {"requests": [
@@ -9946,18 +9951,36 @@ def turso_execute(sql, args, timeout=10):
         first = (body.get("results") or [{}])[0]
         if first.get("type") != "ok":
             log.warning("turso: statement rejected")
-            return False, "unavailable"
-        return True, None
+            return None, "unavailable"
+        return (first.get("response") or {}).get("result") or {}, None
     except urllib.error.HTTPError as e:
         code = getattr(e, "code", 0)
         log.warning(f"turso: request failed status={code}")
-        return False, "unauthorized" if code in (401, 403) else "unavailable"
+        return None, "unauthorized" if code in (401, 403) else "unavailable"
     except (socket.timeout, TimeoutError):
         log.warning("turso: request timed out")
-        return False, "timeout"
+        return None, "timeout"
     except Exception as e:
         log.warning(f"turso: request failed {type(e).__name__}")
-        return False, "unavailable"
+        return None, "unavailable"
+
+
+_FOLLOWED_CALLS_TTL = 600
+_followed_calls = {"time": 0, "titles": []}
+
+
+def followed_calls():
+    """Titles of the calls the radar is sending reminders for. Main thread only: short timeout, read at most
+    every ten minutes; when the database is down the last known titles stay good."""
+    if not (TURSO_DATABASE_URL and TURSO_AUTH_TOKEN):
+        return []
+    if time.time() - _followed_calls["time"] > _FOLLOWED_CALLS_TTL:
+        _followed_calls["time"] = time.time()
+        result, _ = _turso_request("SELECT title FROM opportunities o WHERE status = 'open' AND fits IS NOT NULL AND EXISTS "
+                                   "(SELECT 1 FROM prep_steps s WHERE s.opportunity_id = o.id) ORDER BY deadline", [], 4)
+        if result is not None:
+            _followed_calls["titles"] = [row[0]["value"] for row in result.get("rows") or [] if row and row[0].get("value")]
+    return _followed_calls["titles"]
 
 
 def enqueue_house_request(url, project):
@@ -10048,6 +10071,10 @@ def _cmd_regione(arg, state, excludes):
     tg_send(f"🗺️ Chiedo al motore le case di {html.escape(region[:60])}. Ti rispondo qui entro un minuto.")
 
 
+# What the radar answers about a call it already follows (its calendar_watch.reply), instead of reading a new one.
+_SEGUI_REPLY_RE = re.compile(r"^(?:info|lascia|inviat[oa])\b.{0,110}$", re.IGNORECASE)
+
+
 def _cmd_segui(arg, state, excludes):
     """Queue a link (or a pasted announcement) for the radar: it reads it, matches it to the projects and watches it."""
     text = (arg or "").strip()
@@ -10062,6 +10089,9 @@ def _cmd_segui(arg, state, excludes):
     ok, err = enqueue_opportunity_request(note, urls)
     if not ok:
         tg_send(_HOUSE_ERROR_TEXT.get(err, _HOUSE_ERROR_TEXT["unavailable"]))
+        return
+    if not urls and _SEGUI_REPLY_RE.match(note):
+        tg_send("📌 Ricevuto. Ti rispondo qui entro un minuto.")
         return
     tg_send("📌 Ricevuto. Lo leggo e ti rispondo qui entro un minuto: cos'è, quando scade, per quale progetto va bene.")
 
@@ -12614,7 +12644,7 @@ _PHRASE_TITLES_MAX = 10
 # on purpose: they delete things without asking first.
 _PHRASE_COMMANDS = ("/costi", "/coda", "/lista", "/falliti", "/stato", "/aiuto", "/bandi", "/regione", "/copione",
                     "/lezioni", "/statistiche", "/sub", "/scarica", "/regista", "/sincronizza", "/traduci", "/subeng", "/cancella", "/rimuovi",
-                    "/scansiona")
+                    "/scansiona", "/segui")
 
 _PHRASE_REGIONS = ("abruzzo", "alto adige", "basilicata", "calabria", "campania", "emilia romagna",
                    "friuli venezia giulia", "lazio", "liguria", "lombardia", "marche", "molise", "piemonte", "puglia",
@@ -12638,6 +12668,20 @@ _PHRASE_READS = tuple((command, re.compile(pattern)) for command, pattern in (
                      r"\b(?:mandami|dammi|mostrami|come vanno|quali sono)\b.*\bstatistiche\b"),
     ("/bandi", r"^(?:i )?bandi\b|\b(?:che|quali|ci sono|c e|hai|mostrami|dimmi|qualche|nuovi|prossimi)\b.*\bband[oi]\b"),
 ))
+# Calls the radar follows. Words too common to tell which call a phrase is about:
+_CALL_COMMON_WORDS = {"premio", "bando", "concorso", "contest", "festival", "film", "corto", "corti", "international", "award",
+                      "awards", "screen", "screenwriting", "script", "lab", "fondo", "edizione", "franco"}
+_PHRASE_CALL_LIST_RE = re.compile(r"\bbandi\b.*\b(?:segui|seguendo|seguiamo|ricordi|ricordando|tieni d occhio|tenendo d occhio)\b")
+_PHRASE_CALL_ASK_RE = re.compile(
+    r"\b(?:info|informazioni|dettagli|dimmi|dammi|mandami|mostrami|spiegami|raccontami|parlami|ricordami|saperne|cosa|cos|"
+    r"che|quando|quanto|quanti|come|chi|dove|perche|scade|scadenza|costa|serve|servono|manca|mancano|preparare|prepararmi|"
+    r"materiali|passi|passo|regolamento|requisiti|punto|bando|premio|concorso|posso|devo)\b")
+_PHRASE_CALL_DROP_RE = re.compile(
+    r"\b(?:lasci(?:a|o|amo) (?:perdere|stare)|non (?:mi|ci) interessa|smetti|smettila|rinuncio|non (?:ci )?partecipo|"
+    r"non (?:lo|la) (?:faccio|mando)|non voglio (?:piu )?(?:partecipare|farlo)|non ricordarmi)\b|^(?:lascia|togli)\b")
+_PHRASE_CALL_SENT_RE = re.compile(r"\b(?:inviat|mandat|spedit|consegnat)[oaie]\b")
+_PHRASE_CALL_NOT_SENT_RE = re.compile(r"\b(?:non|cosa|quando|come|chi|va|vanno|dove)\b")
+
 _PHRASE_SMALL_TALK_RE = re.compile(
     r"^(?:(?:ciao|ehi|buongiorno|buonasera|buonanotte|salve|grazie|mille|tante|prego|ok|okay|va bene|bene|perfetto|"
     r"ottimo|bravo|hal)(?: |$))+$")
@@ -12864,8 +12908,39 @@ def propose_for_text(text, library):
                           ("/scarica", title, "🎬 Sì, cercalo"), ("/aiuto", "", "❓ Cosa sai fare")), False
 
 
-def understand_phrase(text, library):
+def _call_phrase(folded, library, calls):
+    """A phrase about a call the radar follows, or None. Asking runs at once; stopping its reminders takes a tap."""
+    if calls and _PHRASE_CALL_LIST_RE.search(folded):
+        return _phrase_run("/segui", "info")
+    said = set(folded.split())
+    film = _title_in_phrase(folded, library)
+    if film:  # "Rolling Thunder Revue" is a film, not Keep Rolling
+        said -= set(film["key"].split())
+    named = {}
+    for title in calls:
+        head = _fold(re.split(r"\s[–—-]\s", title)[0])
+        words = {w for w in _fold(title).split() if len(w) > 3 and not w.isdigit()} - _CALL_COMMON_WORDS
+        if words & said:
+            named[title] = {w for w in head.split() if not w.isdigit()} - _CALL_COMMON_WORDS
+    if not named or "film" in said:
+        return None
+    if len(named) > 1:
+        return _phrase_result("Di quale bando?", *[("/segui", f"info {t}", f"📖 {t}") for t in named]) \
+            if _PHRASE_CALL_ASK_RE.search(folded) else None
+    title, name = next(iter(named.items()))
+    shown = f"<b>{html.escape(title)}</b>"
+    if _PHRASE_CALL_DROP_RE.search(folded):
+        return _phrase_result(f"Smetto di ricordarti {shown}?", ("/segui", f"lascia {title}", "✋ Sì, smetti"))
+    if _PHRASE_CALL_SENT_RE.search(folded) and not _PHRASE_CALL_NOT_SENT_RE.search(folded):
+        return _phrase_result(f"Hai inviato {shown}? Tolgo i promemoria rimasti.", ("/segui", f"inviato {title}", "✅ Sì, inviato"))
+    if said - {"il", "la", "premio", "bando"} == name or _PHRASE_CALL_ASK_RE.search(folded):
+        return _phrase_run("/segui", f"info {title}")
+    return None
+
+
+def understand_phrase(text, library, calls=()):
     """What a message without a slash asks for, or None (see propose_for_text).
+    `calls` are the titles the radar follows (followed_calls()).
     Returns {question, run, options}: `run` means the only option just reads
     something and can start at once; otherwise the options become buttons."""
     text = (text or "").strip().replace("’", "'")
@@ -12882,6 +12957,11 @@ def understand_phrase(text, library):
     has_subs = bool(_PHRASE_SUBS_RE.search(folded))
     subs_of = _PHRASE_SUBS_OF_RE.search(text)
     of_title = subs_of.group(1) if subs_of else ""
+
+    if not has_subs and not _PHRASE_GET_RE.match(text):
+        about_call = _call_phrase(folded, library, calls)
+        if about_call:
+            return about_call
 
     deletion = _PHRASE_DELETE_RE.match(text)
     if deletion:
@@ -12999,7 +13079,7 @@ def _run_phrase_option(option, state, excludes):
 def handle_free_text(text, state, excludes):
     """Main thread: a message with no slash and no link."""
     library = library_index()
-    understood = understand_phrase(text, library)
+    understood = understand_phrase(text, library, followed_calls())
     if not understood:
         understood, known = propose_for_text(text, library)
         log.info(f"phrase: not a request, known={known} options={len(understood['options'])}")

@@ -4476,6 +4476,33 @@ class TestRegioneCommand(unittest.TestCase):
         self.assertTrue(any("/regione" in s for s in sent))
 
 
+class TestFollowedCalls(unittest.TestCase):
+    def setUp(self):
+        for p in (patch.object(hal, "_followed_calls", {"time": 0, "titles": []}),
+                  patch.object(hal, "TURSO_DATABASE_URL", "libsql://x.example"), patch.object(hal, "TURSO_AUTH_TOKEN", "t")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_rows_are_read_once_and_kept_when_the_database_is_down(self):
+        body = {"results": [{"type": "ok", "response": {"result": {"rows": [[{"type": "text", "value": "Keep Rolling 2027"}]]}}}]}
+        answer = MagicMock()
+        answer.__enter__.return_value.read.return_value = json.dumps(body).encode()
+        with patch("urllib.request.urlopen", return_value=answer) as net:
+            self.assertEqual(hal.followed_calls(), ["Keep Rolling 2027"])
+            self.assertEqual(hal.followed_calls(), ["Keep Rolling 2027"])
+            self.assertEqual(net.call_count, 1)
+            self.assertLessEqual(net.call_args[1]["timeout"], 4)
+        hal._followed_calls["time"] = 0
+        with patch("urllib.request.urlopen", side_effect=OSError("down")) as net:
+            self.assertEqual(hal.followed_calls(), ["Keep Rolling 2027"])
+            hal.followed_calls()
+            self.assertEqual(net.call_count, 1)  # an outage is not retried on every message
+
+    def test_without_the_radar_there_are_none(self):
+        with patch.object(hal, "TURSO_DATABASE_URL", ""), patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+            self.assertEqual(hal.followed_calls(), [])
+
+
 class TestSeguiCommand(unittest.TestCase):
     def _run(self, arg, enqueue_result=(True, None)):
         sent = []
@@ -10832,6 +10859,53 @@ class TestUnderstandPhrase(unittest.TestCase):
     def test_question_escapes_html(self):
         self.assertNotIn("<i>", self.understand("scaricami <i>x")["question"])
 
+    CALLS = ["Keep Rolling 2027", "Premio Franco Solinas 2027", "Premio InediTO", "LabMed 2027 – Meditalents",
+             "PAGE International Screenwriting Awards", "Shore Scripts – Script to Screen"]
+
+    def about_calls(self, text, library=None):
+        got = hal.understand_phrase(text, self.library if library is None else library, self.CALLS)
+        return got and (got["run"], [(o["command"], o["arg"]) for o in got["options"]])
+
+    def test_questions_about_a_followed_call_run_at_once(self):
+        for text, title in (
+            ("dimmi di più su Keep Rolling", self.CALLS[0]), ("mi servono più info su keep rolling", self.CALLS[0]),
+            ("Keep Rolling?", self.CALLS[0]), ("cosa devo preparare per il Solinas?", self.CALLS[1]),
+            ("quando scade il bando Solinas", self.CALLS[1]), ("dimmi del bando solinas", self.CALLS[1]),
+            ("quanto costa inedito?", self.CALLS[2]), ("a che punto sono con LabMed", self.CALLS[3]),
+            ("spiegami meglio page awards", self.CALLS[4]), ("cos'è shore scripts?", self.CALLS[5]),
+            ("non ho ancora mandato il Solinas, cosa manca?", self.CALLS[1]), ("cosa va mandato per keep rolling?", self.CALLS[0]),
+        ):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (True, [("/segui", f"info {title}")]))
+
+    def test_the_list_of_followed_calls(self):
+        for text in ("che bandi stai seguendo?", "quali bandi segui per me", "che bandi mi stai ricordando"):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (True, [("/segui", "info")]))
+        self.assertRuns("che bandi ci sono?", "/bandi")
+
+    def test_stopping_the_reminders_asks_first(self):
+        for text in ("lascia perdere Keep Rolling", "keep rolling non mi interessa più", "smetti di ricordarmi Keep Rolling",
+                     "non partecipo a keep rolling"):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (False, [("/segui", "lascia Keep Rolling 2027")]))
+        for text in ("ho mandato il Solinas", "Solinas inviato!", "ho già spedito tutto al solinas"):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (False, [("/segui", "inviato Premio Franco Solinas 2027")]))
+
+    def test_films_are_not_mistaken_for_calls(self):
+        library = self.library + [self.entry("Rolling Thunder Revue")]
+        for text in ("scaricami un film inedito", "hai un film inedito?", "i sottotitoli di Keep Rolling", "scarica Keep Rolling",
+                     "dimmi di più su Rolling Thunder Revue", "quando esce Rolling Thunder Revue", "dimmi di più su Dune"):
+            with self.subTest(text):
+                got = self.about_calls(text, library)
+                self.assertNotIn("/segui", [c for c, _ in got[1]] if got else [])
+        self.assertIsNone(self.understand("dimmi di più su Keep Rolling"))  # no followed calls known: not a request
+
+    def test_two_calls_in_one_phrase_ask_which_one(self):
+        self.assertEqual(self.about_calls("dimmi di più su solinas e inedito"),
+                         (False, [("/segui", f"info {self.CALLS[1]}"), ("/segui", f"info {self.CALLS[2]}")]))
+
     def test_every_command_exists(self):
         for spec in hal._PHRASE_COMMANDS:
             self.assertIsNotNone(hal._find_command(spec), spec)
@@ -10902,6 +10976,19 @@ class TestPhraseFlow(unittest.TestCase):
         self.assertEqual(hal.download_queue.get_nowait(), {"type": "sync", "query": "Dune (2021)", "msg_id": 5})
         self.tap()  # a second tap on the same button does nothing
         self.assertTrue(hal.download_queue.empty())
+
+    def test_followed_calls(self):
+        with patch.object(hal, "followed_calls", return_value=["Keep Rolling 2027"]), \
+             patch.object(hal, "enqueue_opportunity_request", return_value=(True, None)) as enq:
+            self.say("dimmi di più su Keep Rolling")
+            enq.assert_called_once_with("info Keep Rolling 2027", [])
+            self.assertNotIn("Lo leggo", self.sent[0][0])
+            enq.reset_mock()
+            self.sent.clear()
+            self.say("lascia perdere Keep Rolling")
+            enq.assert_not_called()
+            self.tap()
+            enq.assert_called_once_with("lascia Keep Rolling 2027", [])
 
     def test_cancel(self):
         self.say("i sub di Dune sono fuori tempo")
