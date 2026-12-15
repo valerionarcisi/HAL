@@ -4520,6 +4520,11 @@ class TestSeguiCommand(unittest.TestCase):
         enq.assert_not_called()
         self.assertIn("/segui", sent[0])
 
+    def test_a_name_is_queued_as_it_is(self):
+        sent, enq = self._run("Novelle Bug")
+        enq.assert_called_once_with("Novelle Bug", [])
+        self.assertIn("Lo cerco", sent[0])
+
     def test_link_alone_is_queued_without_text_so_the_engine_reads_the_page(self):
         sent, enq = self._run("https://mailchi.mp/aa1/premio-solinas?e=1")
         enq.assert_called_once_with("", ["https://mailchi.mp/aa1/premio-solinas?e=1"])
@@ -10892,6 +10897,13 @@ class TestUnderstandPhrase(unittest.TestCase):
         for text in ("ho mandato il Solinas", "Solinas inviato!", "ho già spedito tutto al solinas"):
             with self.subTest(text):
                 self.assertEqual(self.about_calls(text), (False, [("/segui", "inviato Premio Franco Solinas 2027")]))
+
+    def test_following_a_new_call_by_name_asks_first(self):
+        for text, name in (("segui Novelle Bug", "Novelle Bug"), ("voglio seguire Novelle Bug", "Novelle Bug"),
+                           ("puoi tenere d'occhio il bando Novelle Bug?", "Novelle Bug"), ("tieni d’occhio la residenza Novelle Bug", "Novelle Bug"),
+                           ("Segui il Premio Mattador, grazie", "Premio Mattador")):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (False, [("/segui", name), ("/scarica", name)]))
 
     def test_films_are_not_mistaken_for_calls(self):
         library = self.library + [self.entry("Rolling Thunder Revue")]

@@ -138,6 +138,7 @@ Type `@<bot_username> <text>` in **any** Telegram chat (not just HAL's own) to g
 | "traduci i sottotitoli di Dune" | asks, then `/traduci` (which still shows the cost first) |
 | "cancella Dune" | asks whether you mean the subtitles (`/cancella`) or the film (`/rimuovi`), which then ask for confirmation |
 | "dimmi di più su Keep Rolling", "quando scade il Solinas?", "che bandi stai seguendo?" | `/segui info`: the full card of a call the radar follows, or their list |
+| "segui Nouvelle Bug", "tieni d'occhio il Premio Mattador" | asks, then `/segui <name>`: the radar looks the call up, reads its page and prepares the steps |
 | "lascia perdere Keep Rolling", "ho mandato il Solinas" | asks, then stops the reminders for that call (`/segui lascia`, `/segui inviato`) |
 | "quanto ho speso?", "a che punto sei?", "che film ho?", "che bandi ci sono?", "case di produzione in Toscana" | answers at once |
 

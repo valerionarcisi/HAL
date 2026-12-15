@@ -9976,8 +9976,10 @@ def followed_calls():
         return []
     if time.time() - _followed_calls["time"] > _FOLLOWED_CALLS_TTL:
         _followed_calls["time"] = time.time()
-        result, _ = _turso_request("SELECT title FROM opportunities o WHERE status = 'open' AND fits IS NOT NULL AND EXISTS "
-                                   "(SELECT 1 FROM prep_steps s WHERE s.opportunity_id = o.id) ORDER BY deadline", [], 4)
+        result, _ = _turso_request("SELECT title FROM opportunities o WHERE (EXISTS (SELECT 1 FROM prep_steps s WHERE s.opportunity_id = o.id) "
+                                   "OR EXISTS (SELECT 1 FROM opportunity_log l WHERE l.opportunity_id = o.id AND l.event = 'richiesta')) "
+                                   "AND NOT EXISTS (SELECT 1 FROM opportunity_log l WHERE l.opportunity_id = o.id "
+                                   "AND l.event IN ('lasciata', 'non_adatta', 'inviata')) ORDER BY deadline", [], 4)
         if result is not None:
             _followed_calls["titles"] = [row[0]["value"] for row in result.get("rows") or [] if row and row[0].get("value")]
     return _followed_calls["titles"]
@@ -10082,7 +10084,7 @@ def _cmd_segui(arg, state, excludes):
     if not text:
         tg_send("📌 Mandami il link di un bando, un premio o un concorso, ad esempio:\n"
                 "/segui https://www.premiosolinas.it/concorsi/\n"
-                "Puoi anche incollare il testo dell'annuncio dopo /segui.\n"
+                "Puoi anche scrivere solo il nome, o incollare il testo dell'annuncio dopo /segui.\n"
                 "Lo leggo, ti dico per quale progetto va bene e ti avviso prima della scadenza.")
         return
     note = _URL_IN_TEXT.sub(" ", text).strip()
@@ -10090,8 +10092,12 @@ def _cmd_segui(arg, state, excludes):
     if not ok:
         tg_send(_HOUSE_ERROR_TEXT.get(err, _HOUSE_ERROR_TEXT["unavailable"]))
         return
+    _followed_calls["time"] = 0  # the list is about to change
     if not urls and _SEGUI_REPLY_RE.match(note):
         tg_send("📌 Ricevuto. Ti rispondo qui entro un minuto.")
+        return
+    if not urls and len(note) <= 80 and "\n" not in note:
+        tg_send("📌 Ricevuto. Lo cerco, leggo cosa chiede e ti rispondo qui tra un paio di minuti.")
         return
     tg_send("📌 Ricevuto. Lo leggo e ti rispondo qui entro un minuto: cos'è, quando scade, per quale progetto va bene.")
 
@@ -12710,6 +12716,9 @@ _PHRASE_DELETE_RE = _phrase_verb(r"cancell(?:a|ami|are|armi)|elimin(?:a|ami|are|
                                  r"butta(?: via)?")
 _PHRASE_SYNC_VERB_RE = _phrase_verb(r"sincronizza(?:mi|re)?|(?:ri)?allinea(?:mi|re)?")
 _PHRASE_TRANSLATE_RE = _phrase_verb(r"traduci(?:mi)?|tradur(?:re|mi)")
+_PHRASE_FOLLOW_RE = _phrase_verb(r"segui(?:re|mi)?|(?:tieni|tienimi|tenere|tenermi) d'occhio|monitora(?:re|mi)?")
+_PHRASE_CALL_LEAD_RE = re.compile(r"^(?:anche\s+)?(?:(?:(?:il|la|un|una)\s+)?(?:bando|concorso|residenza|call)\s+(?:(?:di|del|della)\s+)?|"
+                                  r"(?:il|la)\s+(?=premio\b))", re.IGNORECASE)
 _PHRASE_SCAN_RE = _phrase_verb(r"scansiona|controlla|fai una scansione(?: (?:a|del))?")
 _PHRASE_HAVE_RE = re.compile(r"^(?:ho|hai|abbiamo|c'è|c'e|ce l'ho)\s+(?:già\s+|gia\s+)?(.+)$", re.IGNORECASE)
 _PHRASE_DIRECTOR_RES = (
@@ -12962,6 +12971,11 @@ def understand_phrase(text, library, calls=()):
         about_call = _call_phrase(folded, library, calls)
         if about_call:
             return about_call
+        follow = _PHRASE_FOLLOW_RE.match(text)
+        if follow:
+            name = _PHRASE_CALL_LEAD_RE.sub("", follow.group(1)).strip()
+            return _phrase_result(f"Cerco il bando <b>{html.escape(name)}</b> e lo seguo per te?",
+                                  ("/segui", name, "📌 Sì, seguilo"), ("/scarica", name, "🎬 No, è un film"))
 
     deletion = _PHRASE_DELETE_RE.match(text)
     if deletion:
