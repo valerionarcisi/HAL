@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Transcribe Sesame conversations (and any English audio) into Markdown, locally.
+"""Transcribe Sesame and Nuance Labs conversations (and any English audio) into Markdown, locally.
 
 Picks up recordings from inbox folders: the stereo files saved by the
-`sesame-recorder` Chrome extension (left = you, right = Sesame) and any audio or
+`sesame-recorder` Chrome extension (left = you, right = the AI voice) and any audio or
 video dropped in by hand, e.g. an iPhone screen recording. whisper.cpp runs on
 this Mac; nothing is uploaded. A transcribed recording is deleted: only the text is kept.
 
@@ -27,7 +27,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lezioni_audio import notify as notify_with_title, vtt_to_paragraphs  # noqa: E402
 
 MEDIA_EXTENSIONS = (".webm", ".m4a", ".mp3", ".mp4", ".mov", ".wav", ".ogg", ".aac", ".caf")
-SESAME_NAME = re.compile(r"^sesame_(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)_(\w+)\.webm$")
+RECORDING_NAME = re.compile(
+    r"^(?P<site>sesame|nuance)_(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)_(?P<voice>\w+)\.webm$")
+SITE_TITLES = {"sesame": "Sesame", "nuance": "Nuance Labs"}
 SETTLE_SECONDS = 120
 # whisper fills silence with these when one side of the call is quiet. Only phrases nobody
 # says in a chat, so a real "thank you" or "bye" is kept.
@@ -49,7 +51,7 @@ def collect(from_folders, inbox):
         except OSError:
             continue
         for name in names:
-            if SESAME_NAME.match(name) and not os.path.exists(os.path.join(inbox, name)):
+            if RECORDING_NAME.match(name) and not os.path.exists(os.path.join(inbox, name)):
                 shutil.move(os.path.join(folder, name), os.path.join(inbox, name))
                 moved += 1
     return moved
@@ -70,7 +72,7 @@ def pending_files(folders, only_sesame_in, now=None, settle=SETTLE_SECONDS):
             continue
         for name in names:
             path = os.path.join(folder, name)
-            if folder in only_sesame_in and not SESAME_NAME.match(name):
+            if folder in only_sesame_in and not RECORDING_NAME.match(name):
                 continue
             if name.startswith(".") or not name.lower().endswith(MEDIA_EXTENSIONS) or not os.path.isfile(path):
                 continue
@@ -146,11 +148,11 @@ def channel_count(path):
 
 def transcribe(path, model, me):
     """Markdown body of the conversation, or None when nothing was understood."""
-    match = SESAME_NAME.match(os.path.basename(path))
+    match = RECORDING_NAME.match(os.path.basename(path))
     with tempfile.TemporaryDirectory() as tmp:
         if match and channel_count(path) == 2:
             sides = {}
-            for channel, speaker in ((0, me), (1, match.group(7).capitalize())):
+            for channel, speaker in ((0, me), (1, describe(path)[1])):
                 wav = os.path.join(tmp, f"{channel}.wav")
                 if not run_quiet(["ffmpeg", "-v", "error", "-i", path, "-af", f"pan=mono|c0=c{channel}", "-ar", "16000", wav]):
                     return None
@@ -163,12 +165,15 @@ def transcribe(path, model, me):
 
 
 def describe(path):
-    """(when, who) for the title and file name."""
-    match = SESAME_NAME.match(os.path.basename(path))
+    """(when, who, site) for the title and file name; site is None for a file dropped in by hand."""
+    match = RECORDING_NAME.match(os.path.basename(path))
     if match:
-        year, month, day, hour, minute, second, voice = match.groups()
-        return datetime.datetime(int(year), int(month), int(day), int(hour), int(minute)), voice.capitalize()
-    return datetime.datetime.fromtimestamp(os.path.getmtime(path)), "Sesame"
+        site, year, month, day, hour, minute, second, voice = match.groups()
+        when = datetime.datetime(int(year), int(month), int(day), int(hour), int(minute))
+        # A voice the extension could not name is saved under the site's own name.
+        who = SITE_TITLES[site] if voice == site else voice.capitalize()
+        return when, who, site
+    return datetime.datetime.fromtimestamp(os.path.getmtime(path)), "Sesame", None
 
 
 def output_path(folder, when, who):
@@ -183,10 +188,12 @@ def process(path, out_folder, model, me):
     text = transcribe(path, model, me)
     if not text:
         return None
-    when, who = describe(path)
+    when, who, site = describe(path)
     target = output_path(out_folder, when, who)
+    # Sesame's titles stay as they were; other sites say where the call took place.
+    title = who if site in (None, "sesame") or who == SITE_TITLES[site] else f"{who} ({SITE_TITLES[site]})"
     with open(target + ".part", "w", encoding="utf-8") as f:
-        f.write(f"# Conversazione con {who} — {when:%d/%m/%Y %H:%M}\n\n"
+        f.write(f"# Conversazione con {title} — {when:%d/%m/%Y %H:%M}\n\n"
                 "Trascrizione automatica: parole e nomi possono essere sbagliati.\n\n"
                 f"{text}\n")
     os.replace(target + ".part", target)
@@ -196,9 +203,9 @@ def process(path, out_folder, model, me):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Trascrive in inglese le conversazioni con Sesame.")
+    ap = argparse.ArgumentParser(description="Trascrive in inglese le conversazioni con Sesame e Nuance Labs.")
     ap.add_argument("--da", action="append", required=True, help="cartella da cui prendere le registrazioni (ripetibile)")
-    ap.add_argument("--solo-sesame", action="append", default=[], help="cartella in cui considerare solo i file dell'estensione")
+    ap.add_argument("--solo-sesame", action="append", default=[], help="cartella in cui considerare solo i file dell'estensione (Sesame e Nuance)")
     ap.add_argument("--in", dest="out", required=True, help="cartella delle trascrizioni")
     ap.add_argument("--whisper-modello", required=True)
     ap.add_argument("--nome", default="Io", help="come chiamarti nella trascrizione")

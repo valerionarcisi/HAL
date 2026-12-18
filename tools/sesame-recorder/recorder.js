@@ -1,4 +1,4 @@
-// Records each Sesame call into one stereo file: left channel = microphone, right = Sesame's voice.
+// Records each Sesame or Nuance Labs call into one stereo file: left channel = microphone, right = the AI voice.
 // Runs in the page (MAIN world) because it must wrap getUserMedia and RTCPeerConnection before the app uses them.
 // Nothing leaves the computer: the file is saved to Downloads, where a local script transcribes it.
 (() => {
@@ -29,7 +29,8 @@
   };
   log("loaded in", location.href.split("?")[0], window === window.top ? "top" : "frame");
   let micStream = null;
-  let voice = "sesame";
+  const site = location.hostname === "app.nuancelabs.ai" ? "nuance" : "sesame";
+  let voice = site;
   // The call screen names only the voice you are talking to; the home page names both.
   const voiceOnScreen = () => {
     const text = (document.body && document.body.innerText) || "";
@@ -37,6 +38,27 @@
     return found.length === 1 ? found[0].toLowerCase() : null;
   };
   let call = null;
+
+  // Nuance shows one face at a time: the stage button and the line under it name it, and the app
+  // keeps the picked face's key in localStorage, which outlives the swap to the call screen.
+  const nuanceVoice = () => {
+    const stage = document.getElementById("home-stage");
+    const match = /conversation with (\w+)/.exec((stage && stage.getAttribute("aria-label")) || "") ||
+      /connect with (\w+)\./.exec((document.body && document.body.innerText) || "");
+    if (match) return match[1].toLowerCase();
+    try {
+      const key = localStorage.getItem("nuance:face") || "";
+      return /^[a-z]+$/.test(key) && key !== "random" ? key : null;
+    } catch (e) { return null; }
+  };
+  const rememberNuanceVoice = () => {
+    if (call) return;
+    const found = nuanceVoice();
+    if (found && found !== voice) {
+      voice = found;
+      log("voice", voice);
+    }
+  };
 
   // The app starts the call on press and swaps the screen, so a later "click" may never come.
   // Walk up from the pressed element to the first one that names exactly one voice.
@@ -67,7 +89,9 @@
       log("voice", voice);
     }
   };
-  for (const type of ["pointerdown", "keydown"]) document.addEventListener(type, rememberVoice, true);
+  for (const type of ["pointerdown", "keydown"]) {
+    document.addEventListener(type, site === "nuance" ? rememberNuanceVoice : rememberVoice, true);
+  }
 
   const originalGetUserMedia = navigator.mediaDevices && navigator.mediaDevices.getUserMedia;
   if (originalGetUserMedia) {
@@ -101,7 +125,8 @@
     let stopped = false;
     recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
     recorder.onerror = (event) => log("recorder error", event.error && event.error.name);
-    const voiceTimer = setInterval(() => { voice = voiceOnScreen() || voice; }, 2000);
+    if (site === "nuance") rememberNuanceVoice();
+    const voiceTimer = site === "sesame" ? setInterval(() => { voice = voiceOnScreen() || voice; }, 2000) : null;
     recorder.onstop = () => {
       clearInterval(voiceTimer);
       context.close();
@@ -114,7 +139,7 @@
       }
       const link = document.createElement("a");
       link.href = URL.createObjectURL(new Blob(chunks, { type: mimeType }));
-      link.download = `sesame_${stamp(startedAt)}_${voice}.webm`;
+      link.download = `${site}_${stamp(startedAt)}_${voice}.webm`;
       document.documentElement.appendChild(link);
       link.click();
       link.remove();
@@ -172,6 +197,7 @@
       const finish = () => {
         log("state", this.connectionState, this.iceConnectionState, this.signalingState);
         clearTimeout(dropTimer);
+        if (!this.remoteDescription) return;
         if (["closed", "failed"].includes(this.connectionState) || this.signalingState === "closed") {
           if (call) call.stop();
         } else if (this.connectionState === "disconnected" || this.iceConnectionState === "disconnected") {
@@ -183,8 +209,10 @@
       this.addEventListener("iceconnectionstatechange", finish);
       this.addEventListener("signalingstatechange", finish);
     }
+    // Only a connection that reached the server can end the call: Nuance's LiveKit opens and
+    // closes a throwaway one to probe the network while the call is starting.
     close() {
-      if (call) call.stop();
+      if (call && this.remoteDescription) call.stop();
       return super.close();
     }
   }
