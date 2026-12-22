@@ -9904,6 +9904,106 @@ class TestLessons(unittest.TestCase):
         self.assertIn("Non riesco", send.call_args.args[0])
 
 
+class TestLessonCourses(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.nutshell = os.path.join(self.dir, "la-tecnica-nutshell")
+        for folder in (self.nutshell, os.path.join(self.dir, "vuoto"), os.path.join(self.dir, ".nascosta")):
+            os.mkdir(folder)
+        for name in ("04 - Tre piani.mp3", "23 - Pitch night.mp3", "la-tecnica-nutshell/04 - Imprevisto.mp3",
+                     "la-tecnica-nutshell/05 - Il vizio.mp3", ".nascosta/01 - x.mp3"):
+            with open(os.path.join(self.dir, name), "wb") as f:
+                f.write(b"MP3DATA")
+        for target, value in (("LESSONS_DIR", self.dir), ("lesson_queue", hal.Queue())):
+            p = patch.object(hal, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.key = hal.find_courses()[1]["key"]
+
+    def ask(self, arg=""):
+        with patch.object(hal, "tg_send") as send:
+            hal.dispatch_command(f"/lezioni {arg}".strip(), {}, set())
+        return self.shown(send)
+
+    def tap(self, data):
+        action, ref = data.split(":", 1)
+        with patch.object(hal, "tg_answer_callback"), patch.object(hal, "tg_request") as request, \
+             patch.object(hal, "tg_send") as send:
+            hal.handle_lesson_callback(action, ref, "cb", 77)
+        return self.shown(send) if send.called else request
+
+    def shown(self, send):
+        markup = send.call_args.kwargs.get("reply_markup") or {"inline_keyboard": []}
+        return send.call_args.args[0], [(r[0]["text"], r[0]["callback_data"]) for r in markup["inline_keyboard"]]
+
+    def test_only_folders_with_lessons_are_courses_main_first(self):
+        self.assertEqual([c["name"] for c in hal.find_courses()], ["Come si scrive un film", "La tecnica nutshell"])
+
+    def test_command_asks_which_course(self):
+        _, rows = self.ask()
+        self.assertEqual([d for _, d in rows], ["les_list:todo", f"les_list:{self.key}/todo"])
+        self.assertIn("Come si scrive un film · 2 da ascoltare", rows[0][0])
+
+    def test_each_course_lists_only_its_lessons(self):
+        text, rows = self.tap("les_list:todo")
+        self.assertIn("Come si scrive un film", text)
+        self.assertEqual([d for _, d in rows], ["les_send:4", "les_send:23", "les_send:todo"])
+        text, rows = self.tap(f"les_list:{self.key}/todo")
+        self.assertIn("La tecnica nutshell", text)
+        self.assertEqual([d for _, d in rows],
+                         [f"les_send:{self.key}/4", f"les_send:{self.key}/5", f"les_send:{self.key}/todo"])
+
+    def test_course_name_skips_the_question(self):
+        self.assertIn("La tecnica nutshell", self.ask("Nutshell")[0])
+        self.assertIn("0 fatte su 2", self.ask("nutshell tutte")[0])
+        self.assertIn("quale corso", self.ask("boh")[0])
+
+    def test_same_number_is_done_in_one_course_only(self):
+        request = self.tap(f"les_done:{self.key}/4")
+        button = request.call_args.args[1]["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["callback_data"], f"les_undo:{self.key}/4")
+        self.assertEqual(hal.load_done_lessons(self.nutshell), {4})
+        self.assertEqual(hal.load_done_lessons(), set())
+        self.tap(f"les_undo:{self.key}/4")
+        self.tap("les_done:4")
+        self.assertEqual((hal.load_done_lessons(self.nutshell), hal.load_done_lessons()), (set(), {4}))
+
+    def test_finished_course_says_so(self):
+        self.tap(f"les_done:{self.key}/4")
+        self.tap(f"les_done:{self.key}/5")
+        self.assertIn("finito", self.ask()[1][1][0])
+        self.assertIn("finito tutte", self.tap(f"les_list:{self.key}/todo")[0])
+        self.assertIn("2 in tutto", self.ask("tutte")[1][1][0])
+
+    def test_send_all_stays_in_the_course(self):
+        self.tap(f"les_send:{self.key}/todo")
+        paths = [hal.lesson_queue.get_nowait()[2] for _ in range(2)]
+        self.assertTrue(all(os.path.dirname(p) == self.nutshell for p in paths))
+        self.assertTrue(hal.lesson_queue.empty())
+
+    def test_sent_audio_carries_course_and_button(self):
+        with patch.object(hal, "tg_send_audio", return_value=True) as audio:
+            hal.do_send_lesson(*hal.find_lessons(self.nutshell)[0])
+            hal.do_send_lesson(*hal.find_lessons()[0])
+        (other, main) = audio.call_args_list
+        self.assertEqual((other.args[2], main.args[2]), ("La tecnica nutshell", "Come si scrive un film"))
+        datas = [c.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"] for c in (other, main)]
+        self.assertEqual(datas, [f"les_done:{self.key}/4", "les_done:4"])
+
+    def test_unknown_course_queues_nothing(self):
+        for ref in ("deadbeef/4", "la-tecnica-nutshell/4", "../4"):
+            with self.subTest(ref):
+                self.tap(f"les_send:{ref}")
+                self.assertTrue(hal.lesson_queue.empty())
+
+    def test_button_data_fits_telegram(self):
+        os.mkdir(os.path.join(self.dir, "x" * 120))
+        open(os.path.join(self.dir, "x" * 120, "45 - y.mp3"), "wb").close()
+        for _, data in self.ask()[1]:
+            self.assertLessEqual(len(data.encode()), 64)
+
+
 if __name__ == "__main__":
     unittest.main()
 

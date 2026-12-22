@@ -12233,30 +12233,58 @@ def _script_worker():
 # =============================================================================
 # The MP3s are copied here by hand (made by tools/lezioni_audio.py on the Mac):
 # HAL never fetches them, it only sends the ones that are on disk.
+# MP3s directly in LESSONS_DIR are the main course; each subfolder is another one,
+# with its own numbering and its own done files.
 
 LESSONS_DIR = os.environ.get("LESSONS_DIR", "/config/lezioni")
+MAIN_COURSE_NAME = "Come si scrive un film"
 TG_MAX_UPLOAD_BYTES = 50 * 1000 * 1000
 _LESSON_FILE_RE = re.compile(r"^(\d+) - (.+)\.mp3$", re.IGNORECASE)
 lesson_queue = Queue()
 
 
-def find_lessons():
-    """Lesson MP3s on disk as (number, title, path), in course order."""
+def find_lessons(folder=None):
+    """Lesson MP3s of one course (default: the main one) as (number, title, path), in course order."""
+    folder = folder or LESSONS_DIR
     try:
-        names = os.listdir(LESSONS_DIR)
+        names = os.listdir(folder)
     except OSError:
         return []
     lessons = []
     for name in names:
         match = _LESSON_FILE_RE.match(unicodedata.normalize("NFC", name))
         if match:
-            lessons.append((int(match.group(1)), match.group(2), os.path.join(LESSONS_DIR, name)))
+            lessons.append((int(match.group(1)), match.group(2), os.path.join(folder, name)))
     return sorted(lessons)
 
 
-def _lessons_done_file():
+def _course_name(folder):
+    """"la-tecnica-nutshell" -> "La tecnica nutshell"."""
+    if folder == LESSONS_DIR:
+        return MAIN_COURSE_NAME
+    name = " ".join(re.sub(r"[-_]+", " ", os.path.basename(folder)).split())
+    return name[:1].upper() + name[1:]
+
+
+def find_courses():
+    """Courses that have lessons on disk, as {key, name, folder}; the main one first, with key ""."""
+    try:
+        names = sorted(n for n in os.listdir(LESSONS_DIR) if not n.startswith("."))
+    except OSError:
+        return []
+    courses = [{"key": "", "name": MAIN_COURSE_NAME, "folder": LESSONS_DIR}]
+    for name in names:
+        folder = os.path.join(LESSONS_DIR, name)
+        if os.path.isdir(folder):
+            # Hashed because button data is limited to 64 bytes.
+            key = hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+            courses.append({"key": key, "name": _course_name(folder), "folder": folder})
+    return [c for c in courses if find_lessons(c["folder"])]
+
+
+def _lessons_done_file(folder=None):
     # Next to the MP3s, not in state.json: only the main thread (button taps) writes it.
-    return os.path.join(LESSONS_DIR, ".fatte.json")
+    return os.path.join(folder or LESSONS_DIR, ".fatte.json")
 
 
 def _read_lesson_numbers(path):
@@ -12267,22 +12295,23 @@ def _read_lesson_numbers(path):
         return set()
 
 
-def load_site_done_lessons():
+def load_site_done_lessons(folder=None):
     # Written by the Mac's nightly sync (tools/lezioni_audio.py): lessons ticked on the course site.
-    return _read_lesson_numbers(os.path.join(LESSONS_DIR, ".fatte-sito.json"))
+    return _read_lesson_numbers(os.path.join(folder or LESSONS_DIR, ".fatte-sito.json"))
 
 
-def load_done_lessons():
-    return _read_lesson_numbers(_lessons_done_file()) | load_site_done_lessons()
+def load_done_lessons(folder=None):
+    return _read_lesson_numbers(_lessons_done_file(folder)) | load_site_done_lessons(folder)
 
 
-def set_lesson_done(number, done):
-    numbers = _read_lesson_numbers(_lessons_done_file())
+def set_lesson_done(number, done, folder=None):
+    path = _lessons_done_file(folder)
+    numbers = _read_lesson_numbers(path)
     numbers.add(number) if done else numbers.discard(number)
-    tmp = _lessons_done_file() + ".tmp"
+    tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(sorted(numbers), f)
-    os.replace(tmp, _lessons_done_file())
+    os.replace(tmp, path)
 
 
 def _lesson_label(number, title, done=False):
@@ -12292,9 +12321,15 @@ def _lesson_label(number, title, done=False):
     return f"{'✅' if done else '▶️'} {number}. {title}"
 
 
-def _lesson_done_markup(number, done):
-    button = ({"text": "↩️ Segna da fare", "callback_data": f"les_undo:{number}"} if done
-              else {"text": "✅ Segna come fatta", "callback_data": f"les_done:{number}"})
+def _lesson_ref(key, choice):
+    """Button data for a lesson: "4" in the main course, "<course key>/4" in the others."""
+    return f"{key}/{choice}" if key else str(choice)
+
+
+def _lesson_done_markup(number, done, key=""):
+    ref = _lesson_ref(key, number)
+    button = ({"text": "↩️ Segna da fare", "callback_data": f"les_undo:{ref}"} if done
+              else {"text": "✅ Segna come fatta", "callback_data": f"les_done:{ref}"})
     return {"inline_keyboard": [[button]]}
 
 
@@ -12335,45 +12370,77 @@ def tg_send_audio(path, title, performer, reply_markup=None):
 
 
 def _cmd_lezioni(arg, state, excludes):
-    lessons = find_lessons()
-    if not lessons:
+    words = _fold(arg).split()
+    show_all = "tutte" in words or "all" in words
+    wanted = " ".join(w for w in words if w not in ("tutte", "all"))
+    courses = find_courses()
+    if not courses:
         tg_send("🎧 Non ci sono lezioni da ascoltare: la cartella sul NAS è vuota.")
         return
-    done = load_done_lessons()
-    show_all = arg.strip() in ("tutte", "all")
+    named = [c for c in courses if wanted and wanted in _fold(c["name"])]
+    if len(named or courses) == 1:
+        _send_lesson_list((named or courses)[0], show_all)
+        return
+    rows = []
+    for course in named or courses:
+        numbers = {l[0] for l in find_lessons(course["folder"])}
+        todo = len(numbers - load_done_lessons(course["folder"]))
+        count = f"{len(numbers)} in tutto" if show_all else f"{todo} da ascoltare" if todo else "finito ✅"
+        rows.append([{"text": f"📚 {course['name'][:45]} · {count}",
+                      "callback_data": "les_list:" + _lesson_ref(course["key"], "every" if show_all else "todo")}])
+    tg_send("🎧 <b>Di quale corso?</b>", reply_markup={"inline_keyboard": rows})
+
+
+def _send_lesson_list(course, show_all):
+    name, key = html.escape(course["name"]), course["key"]
+    lessons = find_lessons(course["folder"])
+    done = load_done_lessons(course["folder"])
     shown = [l for l in lessons if show_all or l[0] not in done]
     if not shown:
-        tg_send("🎉 Hai finito tutte le lezioni.\nPer riascoltarne una scrivi <code>/lezioni tutte</code>.")
+        tg_send(f"🎉 <b>{name}</b>: hai finito tutte le lezioni.\n"
+                "Per riascoltarne una scrivi <code>/lezioni tutte</code>.")
         return
-    rows = [[{"text": _lesson_label(number, title, number in done), "callback_data": f"les_send:{number}"}]
-            for number, title, _ in shown]
-    rows.append([{"text": "📥 Mandale tutte", "callback_data": "les_send:every" if show_all else "les_send:todo"}])
+    rows = [[{"text": _lesson_label(number, title, number in done),
+              "callback_data": f"les_send:{_lesson_ref(key, number)}"}] for number, title, _ in shown]
+    rows.append([{"text": "📥 Mandale tutte",
+                  "callback_data": f"les_send:{_lesson_ref(key, 'every' if show_all else 'todo')}"}])
+    finished = len(done & {l[0] for l in lessons})
     if show_all:
-        header = f"🎧 <b>Tutte le lezioni</b>: {len(done & {l[0] for l in lessons})} fatte su {len(lessons)}."
+        header = f"🎧 <b>{name}</b>, tutte le lezioni: {finished} fatte su {len(lessons)}."
     else:
-        header = f"🎧 <b>{len(shown)} lezioni da ascoltare</b>"
-        if done:
-            header += f" ({len(lessons) - len(shown)} già fatte: <code>/lezioni tutte</code> per rivederle)"
+        header = f"🎧 <b>{name}</b>: {len(shown)} lezioni da ascoltare"
+        if finished:
+            header += f" ({finished} già fatte: <code>/lezioni tutte</code> per rivederle)"
     tg_send(f"{header}\nTocca quella che vuoi: te la mando qui.", reply_markup={"inline_keyboard": rows})
 
 
-def handle_lesson_callback(action, choice, cb_id, msg_id=None):
-    lessons = find_lessons()
+def handle_lesson_callback(action, ref, cb_id, msg_id=None):
+    key, _, choice = ref.rpartition("/")
+    course = next((c for c in find_courses() if c["key"] == key), None)
+    if not course:
+        tg_answer_callback(cb_id, "⚠️ Non c'è più: scrivi /lezioni")
+        return
+    folder = course["folder"]
+    if action == "les_list":
+        tg_answer_callback(cb_id, "")
+        _send_lesson_list(course, choice == "every")
+        return
+    lessons = find_lessons(folder)
     if action in ("les_done", "les_undo"):
         if not any(str(l[0]) == choice for l in lessons):
             tg_answer_callback(cb_id, "⚠️ Non c'è più: scrivi /lezioni")
             return
         done = action == "les_done"
-        if not done and int(choice) in load_site_done_lessons():
+        if not done and int(choice) in load_site_done_lessons(folder):
             tg_answer_callback(cb_id, "È segnata come fatta sul sito: toglila da lì")
             return
-        set_lesson_done(int(choice), done)
+        set_lesson_done(int(choice), done, folder)
         tg_answer_callback(cb_id, "✅ Segnata come fatta" if done else "↩️ Di nuovo da fare")
         if msg_id:
             tg_request("editMessageReplyMarkup", {"chat_id": TELEGRAM_CHAT_ID, "message_id": msg_id,
-                                                  "reply_markup": _lesson_done_markup(int(choice), done)})
+                                                  "reply_markup": _lesson_done_markup(int(choice), done, key)})
         return
-    done = load_done_lessons()
+    done = load_done_lessons(folder)
     picked = [l for l in lessons if choice == "every" or (choice in ("all", "todo") and l[0] not in done)
               or choice == str(l[0])]
     if not picked:
@@ -12394,8 +12461,10 @@ def do_send_lesson(number, title, path):
     if size > TG_MAX_UPLOAD_BYTES:
         tg_send(f"❌ <b>{label}</b> supera i 50 MB che Telegram accetta da un bot.")
         return
-    markup = _lesson_done_markup(number, number in load_done_lessons())
-    sent = tg_send_audio(path, f"{number}. {title}", "Lezioni", reply_markup=markup)
+    folder = os.path.dirname(path)
+    key = next((c["key"] for c in find_courses() if c["folder"] == folder), "")
+    markup = _lesson_done_markup(number, number in load_done_lessons(folder), key)
+    sent = tg_send_audio(path, f"{number}. {title}", _course_name(folder), reply_markup=markup)
     log.info(f"lesson: number={number} bytes={size} sent={sent}")
     if not sent:
         tg_send(f"❌ Non riesco a mandarti <b>{label}</b>. Riprova con /lezioni.")
@@ -12451,8 +12520,8 @@ COMMANDS = [
      "group": "Scrittura", "args": "[link PDF]",
      "desc": "Traduce un copione PDF (da Drive, mandato in chat o da un link) EN↔IT con l'AI: mostra il costo prima di partire"},
     {"canonical": "/lezioni", "aliases": ["/lessons", "/lezione"], "handler": _cmd_lezioni,
-     "group": "Ascolto", "args": "[tutte]",
-     "desc": "Lezioni del corso in audio da ascoltare qui; ognuna ha «✅ Segna come fatta». Con «tutte» anche quelle fatte"},
+     "group": "Ascolto", "args": "[corso] [tutte]",
+     "desc": "Lezioni dei corsi in audio da ascoltare qui, un corso alla volta; ognuna ha «✅ Segna come fatta». Con «tutte» anche quelle fatte"},
     {"canonical": "/ritraduci", "aliases": ["/retranslate", "/rt"], "handler": _cmd_ritraduci,
      "group": "Gestione sub", "args": "<nome>",
      "desc": "Cancella .it.srt e ritraduce dal .en.srt esistente"},
@@ -13399,7 +13468,7 @@ def process_callbacks(state, excludes):
                 handle_script_callback(action, data.partition(":")[2], cb_id, msg_id)
                 continue
 
-            if action in ("les_send", "les_done", "les_undo"):
+            if action in ("les_list", "les_send", "les_done", "les_undo"):
                 handle_lesson_callback(action, path_hash, cb_id, msg_id)
                 continue
 

@@ -163,6 +163,8 @@ If the film is unclear or several films fit, HAL asks with buttons and downloads
 ### Course lessons (`/lezioni`)
 `/lezioni` (aliases `/lessons`, `/lezione`) lists the lesson MP3s in `LESSONS_DIR` (default `/config/lezioni`, i.e. `hal/lezioni` on the host) and sends the one you tap, or all of them, to your chat. Each audio has «✅ Segna come fatta»: done lessons leave the list (`/lezioni tutte` shows them again, ticked, and «↩️ Segna da fare» undoes it). Ticks made in HAL live in `LESSONS_DIR/.fatte.json` and never reach the course site; lessons ticked on the site are hidden too, from `LESSONS_DIR/.fatte-sito.json`, which the Mac's nightly `tools/lezioni_audio.py --sincronizza` writes. That job also downloads new lessons and their transcripts. Play it with the screen off; Telegram's player has the speed control. The MP3s are made on the Mac by `tools/lezioni_audio.py --sincronizza --nas HOST:DIR`, which downloads each new lesson to a temporary folder and keeps it only on the NAS; files over 50 MB are refused (Telegram's limit for bots).
 
+More than one course: the MP3s directly in `LESSONS_DIR` are «Come si scrive un film», and each subfolder is another course with its own numbering and ticks (`hal/lezioni/la-tecnica-nutshell` shows up as «La tecnica nutshell»). `/lezioni` then asks which course; `/lezioni nutshell` goes straight there. Name the folder without spaces, so that it also works as the script's `--nas HOST:DIR/course-folder`.
+
 ### Scripts (`/copione`)
 `/copione` (aliases `/script`, `/screenplay`) translates a screenplay PDF, only when you ask:
 
