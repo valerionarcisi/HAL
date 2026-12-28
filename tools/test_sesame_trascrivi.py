@@ -49,6 +49,13 @@ class TestPending(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.downloads)), ["holiday.mp4", "sesame_2026-12-12_160000_maya.webm.crdownload"])
         self.assertEqual(os.listdir(self.inbox), ["sesame_2026-12-12_153000_maya.webm"])
 
+    def test_nuance_recordings_count_as_extension_files(self):
+        touch(os.path.join(self.downloads, "nuance_2026-12-18_101500_emma.webm"))
+        touch(os.path.join(self.downloads, "nuance_notes.webm"))
+        self.assertEqual(self.names(), ["nuance_2026-12-18_101500_emma.webm"])
+        self.assertEqual(st.collect([self.downloads], self.inbox), 1)
+        self.assertEqual(os.listdir(self.inbox), ["nuance_2026-12-18_101500_emma.webm"])
+
     def test_files_still_being_written_wait(self):
         touch(os.path.join(self.inbox, "fresh.m4a"), age=10)
         self.assertEqual(self.names(), [])
@@ -78,8 +85,16 @@ class TestTranscriptText(unittest.TestCase):
         self.assertEqual(st.merge_turns({"A": [], "B": []}), "")
 
     def test_describe_sesame_name(self):
-        when, who = st.describe("/x/sesame_2026-12-12_153005_miles.webm")
-        self.assertEqual((when, who), (datetime.datetime(2026, 12, 12, 15, 30), "Miles"))
+        when, who, site = st.describe("/x/sesame_2026-12-12_153005_miles.webm")
+        self.assertEqual((when, who, site), (datetime.datetime(2026, 12, 12, 15, 30), "Miles", "sesame"))
+
+    def test_describe_nuance_name(self):
+        self.assertEqual(st.describe("/x/nuance_2026-12-18_101530_nora.webm"),
+                         (datetime.datetime(2026, 12, 18, 10, 15), "Nora", "nuance"))
+
+    def test_describe_unnamed_voice_uses_the_site(self):
+        self.assertEqual(st.describe("/x/sesame_2026-12-12_153005_sesame.webm")[1], "Sesame")
+        self.assertEqual(st.describe("/x/nuance_2026-12-18_101530_nuance.webm")[1], "Nuance Labs")
 
 
 class TestProcess(unittest.TestCase):
@@ -93,9 +108,9 @@ class TestProcess(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_process(self, text):
+    def run_process(self, text, audio=None):
         with mock.patch.object(st, "transcribe", return_value=text):
-            return st.process(self.audio, self.out, "model", "Valerio")
+            return st.process(audio or self.audio, self.out, "model", "Valerio")
 
     def test_writes_markdown_and_deletes_audio(self):
         target = self.run_process("**Valerio** [0:00:00]: Hi.")
@@ -103,6 +118,15 @@ class TestProcess(unittest.TestCase):
         with open(target, encoding="utf-8") as f:
             self.assertTrue(f.read().startswith("# Conversazione con Maya — 12/12/2026 15:30"))
         self.assertEqual(sorted(os.listdir(self.tmp.name)), ["out"])
+
+    def test_nuance_transcript_names_voice_and_site(self):
+        audio = os.path.join(self.tmp.name, "nuance_2026-12-18_101500_emma.webm")
+        touch(audio)
+        target = self.run_process("**Valerio** [0:00:00]: Hi.", audio)
+        self.assertEqual(os.path.basename(target), "2026-12-18 10.15 - Emma.md")
+        with open(target, encoding="utf-8") as f:
+            self.assertTrue(f.read().startswith("# Conversazione con Emma (Nuance Labs) — 18/12/2026 10:15"))
+        self.assertFalse(os.path.exists(audio))
 
     def test_same_minute_does_not_overwrite(self):
         open(os.path.join(self.out, "2026-12-12 15.30 - Maya.md"), "w").close()
