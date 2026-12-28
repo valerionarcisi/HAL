@@ -30,6 +30,7 @@ import urllib.error
 import urllib.parse
 import zipfile
 import io
+import difflib
 import html
 import html.parser
 import ipaddress
@@ -9927,8 +9928,13 @@ def parse_house_args(arg):
 
 
 def turso_execute(sql, args, timeout=10):
-    """Run one statement on the radar engine's Turso DB through its HTTP pipeline API.
-    Returns (True, None) or (False, error_kind) with error_kind in
+    """Run one statement on the radar engine's Turso DB. Returns (True, None) or (False, error_kind)."""
+    result, err = _turso_request(sql, args, timeout)
+    return result is not None, err
+
+
+def _turso_request(sql, args, timeout):
+    """One statement through the HTTP pipeline API: (result, None) or (None, error_kind) with error_kind in
     unauthorized | timeout | unavailable. Neither the token nor the response body is logged."""
     base = TURSO_DATABASE_URL.replace("libsql://", "https://").rstrip("/")
     payload = {"requests": [
@@ -9946,18 +9952,38 @@ def turso_execute(sql, args, timeout=10):
         first = (body.get("results") or [{}])[0]
         if first.get("type") != "ok":
             log.warning("turso: statement rejected")
-            return False, "unavailable"
-        return True, None
+            return None, "unavailable"
+        return (first.get("response") or {}).get("result") or {}, None
     except urllib.error.HTTPError as e:
         code = getattr(e, "code", 0)
         log.warning(f"turso: request failed status={code}")
-        return False, "unauthorized" if code in (401, 403) else "unavailable"
+        return None, "unauthorized" if code in (401, 403) else "unavailable"
     except (socket.timeout, TimeoutError):
         log.warning("turso: request timed out")
-        return False, "timeout"
+        return None, "timeout"
     except Exception as e:
         log.warning(f"turso: request failed {type(e).__name__}")
-        return False, "unavailable"
+        return None, "unavailable"
+
+
+_FOLLOWED_CALLS_TTL = 600
+_followed_calls = {"time": 0, "titles": []}
+
+
+def followed_calls():
+    """Titles of the calls the radar is sending reminders for. Main thread only: short timeout, read at most
+    every ten minutes; when the database is down the last known titles stay good."""
+    if not (TURSO_DATABASE_URL and TURSO_AUTH_TOKEN):
+        return []
+    if time.time() - _followed_calls["time"] > _FOLLOWED_CALLS_TTL:
+        _followed_calls["time"] = time.time()
+        result, _ = _turso_request("SELECT title FROM opportunities o WHERE (EXISTS (SELECT 1 FROM prep_steps s WHERE s.opportunity_id = o.id) "
+                                   "OR EXISTS (SELECT 1 FROM opportunity_log l WHERE l.opportunity_id = o.id AND l.event = 'richiesta')) "
+                                   "AND NOT EXISTS (SELECT 1 FROM opportunity_log l WHERE l.opportunity_id = o.id "
+                                   "AND l.event IN ('lasciata', 'non_adatta', 'inviata')) ORDER BY deadline", [], 4)
+        if result is not None:
+            _followed_calls["titles"] = [row[0]["value"] for row in result.get("rows") or [] if row and row[0].get("value")]
+    return _followed_calls["titles"]
 
 
 def enqueue_house_request(url, project):
@@ -10048,6 +10074,10 @@ def _cmd_regione(arg, state, excludes):
     tg_send(f"🗺️ Chiedo al motore le case di {html.escape(region[:60])}. Ti rispondo qui entro un minuto.")
 
 
+# What the radar answers about a call it already follows (its calendar_watch.reply), instead of reading a new one.
+_SEGUI_REPLY_RE = re.compile(r"^(?:info|lascia|inviat[oa])\b.{0,110}$", re.IGNORECASE)
+
+
 def _cmd_segui(arg, state, excludes):
     """Queue a link (or a pasted announcement) for the radar: it reads it, matches it to the projects and watches it."""
     text = (arg or "").strip()
@@ -10055,13 +10085,20 @@ def _cmd_segui(arg, state, excludes):
     if not text:
         tg_send("📌 Mandami il link di un bando, un premio o un concorso, ad esempio:\n"
                 "/segui https://www.premiosolinas.it/concorsi/\n"
-                "Puoi anche incollare il testo dell'annuncio dopo /segui.\n"
+                "Puoi anche scrivere solo il nome, o incollare il testo dell'annuncio dopo /segui.\n"
                 "Lo leggo, ti dico per quale progetto va bene e ti avviso prima della scadenza.")
         return
     note = _URL_IN_TEXT.sub(" ", text).strip()
     ok, err = enqueue_opportunity_request(note, urls)
     if not ok:
         tg_send(_HOUSE_ERROR_TEXT.get(err, _HOUSE_ERROR_TEXT["unavailable"]))
+        return
+    _followed_calls["time"] = 0  # the list is about to change
+    if not urls and _SEGUI_REPLY_RE.match(note):
+        tg_send("📌 Ricevuto. Ti rispondo qui entro un minuto.")
+        return
+    if not urls and len(note) <= 80 and "\n" not in note:
+        tg_send("📌 Ricevuto. Lo cerco, leggo cosa chiede e ti rispondo qui tra un paio di minuti.")
         return
     tg_send("📌 Ricevuto. Lo leggo e ti rispondo qui entro un minuto: cos'è, quando scade, per quale progetto va bene.")
 
@@ -12196,30 +12233,58 @@ def _script_worker():
 # =============================================================================
 # The MP3s are copied here by hand (made by tools/lezioni_audio.py on the Mac):
 # HAL never fetches them, it only sends the ones that are on disk.
+# MP3s directly in LESSONS_DIR are the main course; each subfolder is another one,
+# with its own numbering and its own done files.
 
 LESSONS_DIR = os.environ.get("LESSONS_DIR", "/config/lezioni")
+MAIN_COURSE_NAME = "Come si scrive un film"
 TG_MAX_UPLOAD_BYTES = 50 * 1000 * 1000
 _LESSON_FILE_RE = re.compile(r"^(\d+) - (.+)\.mp3$", re.IGNORECASE)
 lesson_queue = Queue()
 
 
-def find_lessons():
-    """Lesson MP3s on disk as (number, title, path), in course order."""
+def find_lessons(folder=None):
+    """Lesson MP3s of one course (default: the main one) as (number, title, path), in course order."""
+    folder = folder or LESSONS_DIR
     try:
-        names = os.listdir(LESSONS_DIR)
+        names = os.listdir(folder)
     except OSError:
         return []
     lessons = []
     for name in names:
         match = _LESSON_FILE_RE.match(unicodedata.normalize("NFC", name))
         if match:
-            lessons.append((int(match.group(1)), match.group(2), os.path.join(LESSONS_DIR, name)))
+            lessons.append((int(match.group(1)), match.group(2), os.path.join(folder, name)))
     return sorted(lessons)
 
 
-def _lessons_done_file():
+def _course_name(folder):
+    """"la-tecnica-nutshell" -> "La tecnica nutshell"."""
+    if folder == LESSONS_DIR:
+        return MAIN_COURSE_NAME
+    name = " ".join(re.sub(r"[-_]+", " ", os.path.basename(folder)).split())
+    return name[:1].upper() + name[1:]
+
+
+def find_courses():
+    """Courses that have lessons on disk, as {key, name, folder}; the main one first, with key ""."""
+    try:
+        names = sorted(n for n in os.listdir(LESSONS_DIR) if not n.startswith("."))
+    except OSError:
+        return []
+    courses = [{"key": "", "name": MAIN_COURSE_NAME, "folder": LESSONS_DIR}]
+    for name in names:
+        folder = os.path.join(LESSONS_DIR, name)
+        if os.path.isdir(folder):
+            # Hashed because button data is limited to 64 bytes.
+            key = hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+            courses.append({"key": key, "name": _course_name(folder), "folder": folder})
+    return [c for c in courses if find_lessons(c["folder"])]
+
+
+def _lessons_done_file(folder=None):
     # Next to the MP3s, not in state.json: only the main thread (button taps) writes it.
-    return os.path.join(LESSONS_DIR, ".fatte.json")
+    return os.path.join(folder or LESSONS_DIR, ".fatte.json")
 
 
 def _read_lesson_numbers(path):
@@ -12230,22 +12295,23 @@ def _read_lesson_numbers(path):
         return set()
 
 
-def load_site_done_lessons():
+def load_site_done_lessons(folder=None):
     # Written by the Mac's nightly sync (tools/lezioni_audio.py): lessons ticked on the course site.
-    return _read_lesson_numbers(os.path.join(LESSONS_DIR, ".fatte-sito.json"))
+    return _read_lesson_numbers(os.path.join(folder or LESSONS_DIR, ".fatte-sito.json"))
 
 
-def load_done_lessons():
-    return _read_lesson_numbers(_lessons_done_file()) | load_site_done_lessons()
+def load_done_lessons(folder=None):
+    return _read_lesson_numbers(_lessons_done_file(folder)) | load_site_done_lessons(folder)
 
 
-def set_lesson_done(number, done):
-    numbers = _read_lesson_numbers(_lessons_done_file())
+def set_lesson_done(number, done, folder=None):
+    path = _lessons_done_file(folder)
+    numbers = _read_lesson_numbers(path)
     numbers.add(number) if done else numbers.discard(number)
-    tmp = _lessons_done_file() + ".tmp"
+    tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(sorted(numbers), f)
-    os.replace(tmp, _lessons_done_file())
+    os.replace(tmp, path)
 
 
 def _lesson_label(number, title, done=False):
@@ -12255,9 +12321,15 @@ def _lesson_label(number, title, done=False):
     return f"{'✅' if done else '▶️'} {number}. {title}"
 
 
-def _lesson_done_markup(number, done):
-    button = ({"text": "↩️ Segna da fare", "callback_data": f"les_undo:{number}"} if done
-              else {"text": "✅ Segna come fatta", "callback_data": f"les_done:{number}"})
+def _lesson_ref(key, choice):
+    """Button data for a lesson: "4" in the main course, "<course key>/4" in the others."""
+    return f"{key}/{choice}" if key else str(choice)
+
+
+def _lesson_done_markup(number, done, key=""):
+    ref = _lesson_ref(key, number)
+    button = ({"text": "↩️ Segna da fare", "callback_data": f"les_undo:{ref}"} if done
+              else {"text": "✅ Segna come fatta", "callback_data": f"les_done:{ref}"})
     return {"inline_keyboard": [[button]]}
 
 
@@ -12298,45 +12370,77 @@ def tg_send_audio(path, title, performer, reply_markup=None):
 
 
 def _cmd_lezioni(arg, state, excludes):
-    lessons = find_lessons()
-    if not lessons:
+    words = _fold(arg).split()
+    show_all = "tutte" in words or "all" in words
+    wanted = " ".join(w for w in words if w not in ("tutte", "all"))
+    courses = find_courses()
+    if not courses:
         tg_send("🎧 Non ci sono lezioni da ascoltare: la cartella sul NAS è vuota.")
         return
-    done = load_done_lessons()
-    show_all = arg.strip() in ("tutte", "all")
+    named = [c for c in courses if wanted and wanted in _fold(c["name"])]
+    if len(named or courses) == 1:
+        _send_lesson_list((named or courses)[0], show_all)
+        return
+    rows = []
+    for course in named or courses:
+        numbers = {l[0] for l in find_lessons(course["folder"])}
+        todo = len(numbers - load_done_lessons(course["folder"]))
+        count = f"{len(numbers)} in tutto" if show_all else f"{todo} da ascoltare" if todo else "finito ✅"
+        rows.append([{"text": f"📚 {course['name'][:45]} · {count}",
+                      "callback_data": "les_list:" + _lesson_ref(course["key"], "every" if show_all else "todo")}])
+    tg_send("🎧 <b>Di quale corso?</b>", reply_markup={"inline_keyboard": rows})
+
+
+def _send_lesson_list(course, show_all):
+    name, key = html.escape(course["name"]), course["key"]
+    lessons = find_lessons(course["folder"])
+    done = load_done_lessons(course["folder"])
     shown = [l for l in lessons if show_all or l[0] not in done]
     if not shown:
-        tg_send("🎉 Hai finito tutte le lezioni.\nPer riascoltarne una scrivi <code>/lezioni tutte</code>.")
+        tg_send(f"🎉 <b>{name}</b>: hai finito tutte le lezioni.\n"
+                "Per riascoltarne una scrivi <code>/lezioni tutte</code>.")
         return
-    rows = [[{"text": _lesson_label(number, title, number in done), "callback_data": f"les_send:{number}"}]
-            for number, title, _ in shown]
-    rows.append([{"text": "📥 Mandale tutte", "callback_data": "les_send:every" if show_all else "les_send:todo"}])
+    rows = [[{"text": _lesson_label(number, title, number in done),
+              "callback_data": f"les_send:{_lesson_ref(key, number)}"}] for number, title, _ in shown]
+    rows.append([{"text": "📥 Mandale tutte",
+                  "callback_data": f"les_send:{_lesson_ref(key, 'every' if show_all else 'todo')}"}])
+    finished = len(done & {l[0] for l in lessons})
     if show_all:
-        header = f"🎧 <b>Tutte le lezioni</b>: {len(done & {l[0] for l in lessons})} fatte su {len(lessons)}."
+        header = f"🎧 <b>{name}</b>, tutte le lezioni: {finished} fatte su {len(lessons)}."
     else:
-        header = f"🎧 <b>{len(shown)} lezioni da ascoltare</b>"
-        if done:
-            header += f" ({len(lessons) - len(shown)} già fatte: <code>/lezioni tutte</code> per rivederle)"
+        header = f"🎧 <b>{name}</b>: {len(shown)} lezioni da ascoltare"
+        if finished:
+            header += f" ({finished} già fatte: <code>/lezioni tutte</code> per rivederle)"
     tg_send(f"{header}\nTocca quella che vuoi: te la mando qui.", reply_markup={"inline_keyboard": rows})
 
 
-def handle_lesson_callback(action, choice, cb_id, msg_id=None):
-    lessons = find_lessons()
+def handle_lesson_callback(action, ref, cb_id, msg_id=None):
+    key, _, choice = ref.rpartition("/")
+    course = next((c for c in find_courses() if c["key"] == key), None)
+    if not course:
+        tg_answer_callback(cb_id, "⚠️ Non c'è più: scrivi /lezioni")
+        return
+    folder = course["folder"]
+    if action == "les_list":
+        tg_answer_callback(cb_id, "")
+        _send_lesson_list(course, choice == "every")
+        return
+    lessons = find_lessons(folder)
     if action in ("les_done", "les_undo"):
         if not any(str(l[0]) == choice for l in lessons):
             tg_answer_callback(cb_id, "⚠️ Non c'è più: scrivi /lezioni")
             return
         done = action == "les_done"
-        if not done and int(choice) in load_site_done_lessons():
+        if not done and int(choice) in load_site_done_lessons(folder):
             tg_answer_callback(cb_id, "È segnata come fatta sul sito: toglila da lì")
             return
-        set_lesson_done(int(choice), done)
+        set_lesson_done(int(choice), done, folder)
         tg_answer_callback(cb_id, "✅ Segnata come fatta" if done else "↩️ Di nuovo da fare")
         if msg_id:
             tg_request("editMessageReplyMarkup", {"chat_id": TELEGRAM_CHAT_ID, "message_id": msg_id,
-                                                  "reply_markup": _lesson_done_markup(int(choice), done)})
+                                                  "reply_markup": _lesson_done_markup(int(choice), done, key)})
         return
-    done = load_done_lessons()
+    done = load_done_lessons(folder)
     picked = [l for l in lessons if choice == "every" or (choice in ("all", "todo") and l[0] not in done)
               or choice == str(l[0])]
     if not picked:
@@ -12357,8 +12461,10 @@ def do_send_lesson(number, title, path):
     if size > TG_MAX_UPLOAD_BYTES:
         tg_send(f"❌ <b>{label}</b> supera i 50 MB che Telegram accetta da un bot.")
         return
-    markup = _lesson_done_markup(number, number in load_done_lessons())
-    sent = tg_send_audio(path, f"{number}. {title}", "Lezioni", reply_markup=markup)
+    folder = os.path.dirname(path)
+    key = next((c["key"] for c in find_courses() if c["folder"] == folder), "")
+    markup = _lesson_done_markup(number, number in load_done_lessons(folder), key)
+    sent = tg_send_audio(path, f"{number}. {title}", _course_name(folder), reply_markup=markup)
     log.info(f"lesson: number={number} bytes={size} sent={sent}")
     if not sent:
         tg_send(f"❌ Non riesco a mandarti <b>{label}</b>. Riprova con /lezioni.")
@@ -12414,8 +12520,8 @@ COMMANDS = [
      "group": "Scrittura", "args": "[link PDF]",
      "desc": "Traduce un copione PDF (da Drive, mandato in chat o da un link) EN↔IT con l'AI: mostra il costo prima di partire"},
     {"canonical": "/lezioni", "aliases": ["/lessons", "/lezione"], "handler": _cmd_lezioni,
-     "group": "Ascolto", "args": "[tutte]",
-     "desc": "Lezioni del corso in audio da ascoltare qui; ognuna ha «✅ Segna come fatta». Con «tutte» anche quelle fatte"},
+     "group": "Ascolto", "args": "[corso] [tutte]",
+     "desc": "Lezioni dei corsi in audio da ascoltare qui, un corso alla volta; ognuna ha «✅ Segna come fatta». Con «tutte» anche quelle fatte"},
     {"canonical": "/ritraduci", "aliases": ["/retranslate", "/rt"], "handler": _cmd_ritraduci,
      "group": "Gestione sub", "args": "<nome>",
      "desc": "Cancella .it.srt e ritraduce dal .en.srt esistente"},
@@ -12614,7 +12720,7 @@ _PHRASE_TITLES_MAX = 10
 # on purpose: they delete things without asking first.
 _PHRASE_COMMANDS = ("/costi", "/coda", "/lista", "/falliti", "/stato", "/aiuto", "/bandi", "/regione", "/copione",
                     "/lezioni", "/statistiche", "/sub", "/scarica", "/regista", "/sincronizza", "/traduci", "/subeng", "/cancella", "/rimuovi",
-                    "/scansiona")
+                    "/scansiona", "/segui")
 
 _PHRASE_REGIONS = ("abruzzo", "alto adige", "basilicata", "calabria", "campania", "emilia romagna",
                    "friuli venezia giulia", "lazio", "liguria", "lombardia", "marche", "molise", "piemonte", "puglia",
@@ -12638,6 +12744,20 @@ _PHRASE_READS = tuple((command, re.compile(pattern)) for command, pattern in (
                      r"\b(?:mandami|dammi|mostrami|come vanno|quali sono)\b.*\bstatistiche\b"),
     ("/bandi", r"^(?:i )?bandi\b|\b(?:che|quali|ci sono|c e|hai|mostrami|dimmi|qualche|nuovi|prossimi)\b.*\bband[oi]\b"),
 ))
+# Calls the radar follows. Words too common to tell which call a phrase is about:
+_CALL_COMMON_WORDS = {"premio", "bando", "concorso", "contest", "festival", "film", "corto", "corti", "international", "award",
+                      "awards", "screen", "screenwriting", "script", "lab", "fondo", "edizione", "franco"}
+_PHRASE_CALL_LIST_RE = re.compile(r"\bbandi\b.*\b(?:segui|seguendo|seguiamo|ricordi|ricordando|tieni d occhio|tenendo d occhio)\b")
+_PHRASE_CALL_ASK_RE = re.compile(
+    r"\b(?:info|informazioni|dettagli|dimmi|dammi|mandami|mostrami|spiegami|raccontami|parlami|ricordami|saperne|cosa|cos|"
+    r"che|quando|quanto|quanti|come|chi|dove|perche|scade|scadenza|costa|serve|servono|manca|mancano|preparare|prepararmi|"
+    r"materiali|passi|passo|regolamento|requisiti|punto|bando|premio|concorso|posso|devo)\b")
+_PHRASE_CALL_DROP_RE = re.compile(
+    r"\b(?:lasci(?:a|o|amo) (?:perdere|stare)|non (?:mi|ci) interessa|smetti|smettila|rinuncio|non (?:ci )?partecipo|"
+    r"non (?:lo|la) (?:faccio|mando)|non voglio (?:piu )?(?:partecipare|farlo)|non ricordarmi)\b|^(?:lascia|togli)\b")
+_PHRASE_CALL_SENT_RE = re.compile(r"\b(?:inviat|mandat|spedit|consegnat)[oaie]\b")
+_PHRASE_CALL_NOT_SENT_RE = re.compile(r"\b(?:non|cosa|quando|come|chi|va|vanno|dove)\b")
+
 _PHRASE_SMALL_TALK_RE = re.compile(
     r"^(?:(?:ciao|ehi|buongiorno|buonasera|buonanotte|salve|grazie|mille|tante|prego|ok|okay|va bene|bene|perfetto|"
     r"ottimo|bravo|hal)(?: |$))+$")
@@ -12666,6 +12786,9 @@ _PHRASE_DELETE_RE = _phrase_verb(r"cancell(?:a|ami|are|armi)|elimin(?:a|ami|are|
                                  r"butta(?: via)?")
 _PHRASE_SYNC_VERB_RE = _phrase_verb(r"sincronizza(?:mi|re)?|(?:ri)?allinea(?:mi|re)?")
 _PHRASE_TRANSLATE_RE = _phrase_verb(r"traduci(?:mi)?|tradur(?:re|mi)")
+_PHRASE_FOLLOW_RE = _phrase_verb(r"segui(?:re|mi)?|(?:tieni|tienimi|tenere|tenermi) d'occhio|monitora(?:re|mi)?")
+_PHRASE_CALL_LEAD_RE = re.compile(r"^(?:anche\s+)?(?:(?:(?:il|la|un|una)\s+)?(?:bando|concorso|residenza|call)\s+(?:(?:di|del|della)\s+)?|"
+                                  r"(?:il|la)\s+(?=premio\b))", re.IGNORECASE)
 _PHRASE_SCAN_RE = _phrase_verb(r"scansiona|controlla|fai una scansione(?: (?:a|del))?")
 _PHRASE_HAVE_RE = re.compile(r"^(?:ho|hai|abbiamo|c'è|c'e|ce l'ho)\s+(?:già\s+|gia\s+)?(.+)$", re.IGNORECASE)
 _PHRASE_DIRECTOR_RES = (
@@ -12864,8 +12987,45 @@ def propose_for_text(text, library):
                           ("/scarica", title, "🎬 Sì, cercalo"), ("/aiuto", "", "❓ Cosa sai fare")), False
 
 
-def understand_phrase(text, library):
+def _said(word, words):
+    """`word` is among `words`, one typing slip allowed in a long one ("novelle" for "nouvelle")."""
+    return word in words or (len(word) >= 6 and bool(difflib.get_close_matches(word, words, 1, 0.88)))
+
+
+def _call_phrase(folded, library, calls):
+    """A phrase about a call the radar follows, or None. Asking runs at once; stopping its reminders takes a tap."""
+    if calls and _PHRASE_CALL_LIST_RE.search(folded):
+        return _phrase_run("/segui", "info")
+    said = set(folded.split())
+    film = _title_in_phrase(folded, library)
+    if film:  # "Rolling Thunder Revue" is a film, not Keep Rolling
+        said -= set(film["key"].split())
+    named = {}
+    for title in calls:
+        head = _fold(re.split(r"\s[–—-]\s", title)[0])
+        words = {w for w in _fold(title).split() if len(w) > 3 and not w.isdigit()} - _CALL_COMMON_WORDS
+        if any(_said(w, said) for w in words):
+            named[title] = {w for w in head.split() if not w.isdigit()} - _CALL_COMMON_WORDS - {"vol"}
+    if not named or "film" in said:
+        return None
+    if len(named) > 1:
+        return _phrase_result("Di quale bando?", *[("/segui", f"info {t}", f"📖 {t}") for t in named]) \
+            if _PHRASE_CALL_ASK_RE.search(folded) else None
+    title, name = next(iter(named.items()))
+    shown = f"<b>{html.escape(title)}</b>"
+    if _PHRASE_CALL_DROP_RE.search(folded):
+        return _phrase_result(f"Smetto di ricordarti {shown}?", ("/segui", f"lascia {title}", "✋ Sì, smetti"))
+    if _PHRASE_CALL_SENT_RE.search(folded) and not _PHRASE_CALL_NOT_SENT_RE.search(folded):
+        return _phrase_result(f"Hai inviato {shown}? Tolgo i promemoria rimasti.", ("/segui", f"inviato {title}", "✅ Sì, inviato"))
+    bare = said - {"il", "la", "premio", "bando"}
+    if (len(bare) == len(name) and all(_said(w, bare) for w in name)) or _PHRASE_CALL_ASK_RE.search(folded):
+        return _phrase_run("/segui", f"info {title}")
+    return None
+
+
+def understand_phrase(text, library, calls=()):
     """What a message without a slash asks for, or None (see propose_for_text).
+    `calls` are the titles the radar follows (followed_calls()).
     Returns {question, run, options}: `run` means the only option just reads
     something and can start at once; otherwise the options become buttons."""
     text = (text or "").strip().replace("’", "'")
@@ -12882,6 +13042,16 @@ def understand_phrase(text, library):
     has_subs = bool(_PHRASE_SUBS_RE.search(folded))
     subs_of = _PHRASE_SUBS_OF_RE.search(text)
     of_title = subs_of.group(1) if subs_of else ""
+
+    if not has_subs and not _PHRASE_GET_RE.match(text):
+        about_call = _call_phrase(folded, library, calls)
+        if about_call:
+            return about_call
+        follow = _PHRASE_FOLLOW_RE.match(text)
+        if follow:
+            name = _PHRASE_CALL_LEAD_RE.sub("", follow.group(1)).strip()
+            return _phrase_result(f"Cerco il bando <b>{html.escape(name)}</b> e lo seguo per te?",
+                                  ("/segui", name, "📌 Sì, seguilo"), ("/scarica", name, "🎬 No, è un film"))
 
     deletion = _PHRASE_DELETE_RE.match(text)
     if deletion:
@@ -12999,7 +13169,7 @@ def _run_phrase_option(option, state, excludes):
 def handle_free_text(text, state, excludes):
     """Main thread: a message with no slash and no link."""
     library = library_index()
-    understood = understand_phrase(text, library)
+    understood = understand_phrase(text, library, followed_calls())
     if not understood:
         understood, known = propose_for_text(text, library)
         log.info(f"phrase: not a request, known={known} options={len(understood['options'])}")
@@ -13298,7 +13468,7 @@ def process_callbacks(state, excludes):
                 handle_script_callback(action, data.partition(":")[2], cb_id, msg_id)
                 continue
 
-            if action in ("les_send", "les_done", "les_undo"):
+            if action in ("les_list", "les_send", "les_done", "les_undo"):
                 handle_lesson_callback(action, path_hash, cb_id, msg_id)
                 continue
 

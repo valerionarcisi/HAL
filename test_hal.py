@@ -4476,6 +4476,33 @@ class TestRegioneCommand(unittest.TestCase):
         self.assertTrue(any("/regione" in s for s in sent))
 
 
+class TestFollowedCalls(unittest.TestCase):
+    def setUp(self):
+        for p in (patch.object(hal, "_followed_calls", {"time": 0, "titles": []}),
+                  patch.object(hal, "TURSO_DATABASE_URL", "libsql://x.example"), patch.object(hal, "TURSO_AUTH_TOKEN", "t")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_rows_are_read_once_and_kept_when_the_database_is_down(self):
+        body = {"results": [{"type": "ok", "response": {"result": {"rows": [[{"type": "text", "value": "Keep Rolling 2027"}]]}}}]}
+        answer = MagicMock()
+        answer.__enter__.return_value.read.return_value = json.dumps(body).encode()
+        with patch("urllib.request.urlopen", return_value=answer) as net:
+            self.assertEqual(hal.followed_calls(), ["Keep Rolling 2027"])
+            self.assertEqual(hal.followed_calls(), ["Keep Rolling 2027"])
+            self.assertEqual(net.call_count, 1)
+            self.assertLessEqual(net.call_args[1]["timeout"], 4)
+        hal._followed_calls["time"] = 0
+        with patch("urllib.request.urlopen", side_effect=OSError("down")) as net:
+            self.assertEqual(hal.followed_calls(), ["Keep Rolling 2027"])
+            hal.followed_calls()
+            self.assertEqual(net.call_count, 1)  # an outage is not retried on every message
+
+    def test_without_the_radar_there_are_none(self):
+        with patch.object(hal, "TURSO_DATABASE_URL", ""), patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+            self.assertEqual(hal.followed_calls(), [])
+
+
 class TestSeguiCommand(unittest.TestCase):
     def _run(self, arg, enqueue_result=(True, None)):
         sent = []
@@ -4492,6 +4519,11 @@ class TestSeguiCommand(unittest.TestCase):
         sent, enq = self._run("")
         enq.assert_not_called()
         self.assertIn("/segui", sent[0])
+
+    def test_a_name_is_queued_as_it_is(self):
+        sent, enq = self._run("Novelle Bug")
+        enq.assert_called_once_with("Novelle Bug", [])
+        self.assertIn("Lo cerco", sent[0])
 
     def test_link_alone_is_queued_without_text_so_the_engine_reads_the_page(self):
         sent, enq = self._run("https://mailchi.mp/aa1/premio-solinas?e=1")
@@ -9872,6 +9904,106 @@ class TestLessons(unittest.TestCase):
         self.assertIn("Non riesco", send.call_args.args[0])
 
 
+class TestLessonCourses(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.nutshell = os.path.join(self.dir, "la-tecnica-nutshell")
+        for folder in (self.nutshell, os.path.join(self.dir, "vuoto"), os.path.join(self.dir, ".nascosta")):
+            os.mkdir(folder)
+        for name in ("04 - Tre piani.mp3", "23 - Pitch night.mp3", "la-tecnica-nutshell/04 - Imprevisto.mp3",
+                     "la-tecnica-nutshell/05 - Il vizio.mp3", ".nascosta/01 - x.mp3"):
+            with open(os.path.join(self.dir, name), "wb") as f:
+                f.write(b"MP3DATA")
+        for target, value in (("LESSONS_DIR", self.dir), ("lesson_queue", hal.Queue())):
+            p = patch.object(hal, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.key = hal.find_courses()[1]["key"]
+
+    def ask(self, arg=""):
+        with patch.object(hal, "tg_send") as send:
+            hal.dispatch_command(f"/lezioni {arg}".strip(), {}, set())
+        return self.shown(send)
+
+    def tap(self, data):
+        action, ref = data.split(":", 1)
+        with patch.object(hal, "tg_answer_callback"), patch.object(hal, "tg_request") as request, \
+             patch.object(hal, "tg_send") as send:
+            hal.handle_lesson_callback(action, ref, "cb", 77)
+        return self.shown(send) if send.called else request
+
+    def shown(self, send):
+        markup = send.call_args.kwargs.get("reply_markup") or {"inline_keyboard": []}
+        return send.call_args.args[0], [(r[0]["text"], r[0]["callback_data"]) for r in markup["inline_keyboard"]]
+
+    def test_only_folders_with_lessons_are_courses_main_first(self):
+        self.assertEqual([c["name"] for c in hal.find_courses()], ["Come si scrive un film", "La tecnica nutshell"])
+
+    def test_command_asks_which_course(self):
+        _, rows = self.ask()
+        self.assertEqual([d for _, d in rows], ["les_list:todo", f"les_list:{self.key}/todo"])
+        self.assertIn("Come si scrive un film · 2 da ascoltare", rows[0][0])
+
+    def test_each_course_lists_only_its_lessons(self):
+        text, rows = self.tap("les_list:todo")
+        self.assertIn("Come si scrive un film", text)
+        self.assertEqual([d for _, d in rows], ["les_send:4", "les_send:23", "les_send:todo"])
+        text, rows = self.tap(f"les_list:{self.key}/todo")
+        self.assertIn("La tecnica nutshell", text)
+        self.assertEqual([d for _, d in rows],
+                         [f"les_send:{self.key}/4", f"les_send:{self.key}/5", f"les_send:{self.key}/todo"])
+
+    def test_course_name_skips_the_question(self):
+        self.assertIn("La tecnica nutshell", self.ask("Nutshell")[0])
+        self.assertIn("0 fatte su 2", self.ask("nutshell tutte")[0])
+        self.assertIn("quale corso", self.ask("boh")[0])
+
+    def test_same_number_is_done_in_one_course_only(self):
+        request = self.tap(f"les_done:{self.key}/4")
+        button = request.call_args.args[1]["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["callback_data"], f"les_undo:{self.key}/4")
+        self.assertEqual(hal.load_done_lessons(self.nutshell), {4})
+        self.assertEqual(hal.load_done_lessons(), set())
+        self.tap(f"les_undo:{self.key}/4")
+        self.tap("les_done:4")
+        self.assertEqual((hal.load_done_lessons(self.nutshell), hal.load_done_lessons()), (set(), {4}))
+
+    def test_finished_course_says_so(self):
+        self.tap(f"les_done:{self.key}/4")
+        self.tap(f"les_done:{self.key}/5")
+        self.assertIn("finito", self.ask()[1][1][0])
+        self.assertIn("finito tutte", self.tap(f"les_list:{self.key}/todo")[0])
+        self.assertIn("2 in tutto", self.ask("tutte")[1][1][0])
+
+    def test_send_all_stays_in_the_course(self):
+        self.tap(f"les_send:{self.key}/todo")
+        paths = [hal.lesson_queue.get_nowait()[2] for _ in range(2)]
+        self.assertTrue(all(os.path.dirname(p) == self.nutshell for p in paths))
+        self.assertTrue(hal.lesson_queue.empty())
+
+    def test_sent_audio_carries_course_and_button(self):
+        with patch.object(hal, "tg_send_audio", return_value=True) as audio:
+            hal.do_send_lesson(*hal.find_lessons(self.nutshell)[0])
+            hal.do_send_lesson(*hal.find_lessons()[0])
+        (other, main) = audio.call_args_list
+        self.assertEqual((other.args[2], main.args[2]), ("La tecnica nutshell", "Come si scrive un film"))
+        datas = [c.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"] for c in (other, main)]
+        self.assertEqual(datas, [f"les_done:{self.key}/4", "les_done:4"])
+
+    def test_unknown_course_queues_nothing(self):
+        for ref in ("deadbeef/4", "la-tecnica-nutshell/4", "../4"):
+            with self.subTest(ref):
+                self.tap(f"les_send:{ref}")
+                self.assertTrue(hal.lesson_queue.empty())
+
+    def test_button_data_fits_telegram(self):
+        os.mkdir(os.path.join(self.dir, "x" * 120))
+        open(os.path.join(self.dir, "x" * 120, "45 - y.mp3"), "wb").close()
+        for _, data in self.ask()[1]:
+            self.assertLessEqual(len(data.encode()), 64)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -10832,6 +10964,67 @@ class TestUnderstandPhrase(unittest.TestCase):
     def test_question_escapes_html(self):
         self.assertNotIn("<i>", self.understand("scaricami <i>x")["question"])
 
+    CALLS = ["Keep Rolling 2027", "Premio Franco Solinas 2027", "Premio InediTO", "LabMed 2027 – Meditalents",
+             "PAGE International Screenwriting Awards", "Shore Scripts – Script to Screen"]
+
+    def about_calls(self, text, library=None):
+        got = hal.understand_phrase(text, self.library if library is None else library, self.CALLS)
+        return got and (got["run"], [(o["command"], o["arg"]) for o in got["options"]])
+
+    def test_questions_about_a_followed_call_run_at_once(self):
+        for text, title in (
+            ("dimmi di più su Keep Rolling", self.CALLS[0]), ("mi servono più info su keep rolling", self.CALLS[0]),
+            ("Keep Rolling?", self.CALLS[0]), ("cosa devo preparare per il Solinas?", self.CALLS[1]),
+            ("quando scade il bando Solinas", self.CALLS[1]), ("dimmi del bando solinas", self.CALLS[1]),
+            ("quanto costa inedito?", self.CALLS[2]), ("a che punto sono con LabMed", self.CALLS[3]),
+            ("spiegami meglio page awards", self.CALLS[4]), ("cos'è shore scripts?", self.CALLS[5]),
+            ("non ho ancora mandato il Solinas, cosa manca?", self.CALLS[1]), ("cosa va mandato per keep rolling?", self.CALLS[0]),
+        ):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (True, [("/segui", f"info {title}")]))
+
+    def test_a_misspelled_call_is_still_recognised(self):
+        with patch.object(self, "CALLS", self.CALLS + ["Nouvelle Bug Vol. 6"]):
+            for text in ("dimmi di più su Novelle Bug", "novelle bug", "quanto costa nouvele bug?"):
+                with self.subTest(text):
+                    self.assertEqual(self.about_calls(text), (True, [("/segui", "info Nouvelle Bug Vol. 6")]))
+            self.assertIsNone(self.about_calls("novella"))
+
+    def test_the_list_of_followed_calls(self):
+        for text in ("che bandi stai seguendo?", "quali bandi segui per me", "che bandi mi stai ricordando"):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (True, [("/segui", "info")]))
+        self.assertRuns("che bandi ci sono?", "/bandi")
+
+    def test_stopping_the_reminders_asks_first(self):
+        for text in ("lascia perdere Keep Rolling", "keep rolling non mi interessa più", "smetti di ricordarmi Keep Rolling",
+                     "non partecipo a keep rolling"):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (False, [("/segui", "lascia Keep Rolling 2027")]))
+        for text in ("ho mandato il Solinas", "Solinas inviato!", "ho già spedito tutto al solinas"):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (False, [("/segui", "inviato Premio Franco Solinas 2027")]))
+
+    def test_following_a_new_call_by_name_asks_first(self):
+        for text, name in (("segui Novelle Bug", "Novelle Bug"), ("voglio seguire Novelle Bug", "Novelle Bug"),
+                           ("puoi tenere d'occhio il bando Novelle Bug?", "Novelle Bug"), ("tieni d’occhio la residenza Novelle Bug", "Novelle Bug"),
+                           ("Segui il Premio Mattador, grazie", "Premio Mattador")):
+            with self.subTest(text):
+                self.assertEqual(self.about_calls(text), (False, [("/segui", name), ("/scarica", name)]))
+
+    def test_films_are_not_mistaken_for_calls(self):
+        library = self.library + [self.entry("Rolling Thunder Revue")]
+        for text in ("scaricami un film inedito", "hai un film inedito?", "i sottotitoli di Keep Rolling", "scarica Keep Rolling",
+                     "dimmi di più su Rolling Thunder Revue", "quando esce Rolling Thunder Revue", "dimmi di più su Dune"):
+            with self.subTest(text):
+                got = self.about_calls(text, library)
+                self.assertNotIn("/segui", [c for c, _ in got[1]] if got else [])
+        self.assertIsNone(self.understand("dimmi di più su Keep Rolling"))  # no followed calls known: not a request
+
+    def test_two_calls_in_one_phrase_ask_which_one(self):
+        self.assertEqual(self.about_calls("dimmi di più su solinas e inedito"),
+                         (False, [("/segui", f"info {self.CALLS[1]}"), ("/segui", f"info {self.CALLS[2]}")]))
+
     def test_every_command_exists(self):
         for spec in hal._PHRASE_COMMANDS:
             self.assertIsNotNone(hal._find_command(spec), spec)
@@ -10902,6 +11095,19 @@ class TestPhraseFlow(unittest.TestCase):
         self.assertEqual(hal.download_queue.get_nowait(), {"type": "sync", "query": "Dune (2021)", "msg_id": 5})
         self.tap()  # a second tap on the same button does nothing
         self.assertTrue(hal.download_queue.empty())
+
+    def test_followed_calls(self):
+        with patch.object(hal, "followed_calls", return_value=["Keep Rolling 2027"]), \
+             patch.object(hal, "enqueue_opportunity_request", return_value=(True, None)) as enq:
+            self.say("dimmi di più su Keep Rolling")
+            enq.assert_called_once_with("info Keep Rolling 2027", [])
+            self.assertNotIn("Lo leggo", self.sent[0][0])
+            enq.reset_mock()
+            self.sent.clear()
+            self.say("lascia perdere Keep Rolling")
+            enq.assert_not_called()
+            self.tap()
+            enq.assert_called_once_with("lascia Keep Rolling 2027", [])
 
     def test_cancel(self):
         self.say("i sub di Dune sono fuori tempo")
