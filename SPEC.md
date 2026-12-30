@@ -633,6 +633,16 @@ people, stores the house and replies in the same chat with what it found.
 
 Failure kinds shown to the user: `not_configured`, `unauthorized`, `timeout`, `unavailable`.
 
+## `/invia` — approve and send the drafted emails
+
+`/invia` (alias `/send`) queues a `sponsor_send` row with an empty payload; `/invia ferma` queues `ferma`. The radar
+engine replies in the chat with each distinct text once, the recipients (with their tailored sentence) and two buttons,
+`wt_send:<batch>` / `wt_no:<batch>`. A tap queues `si <batch>` or `no <batch>`: this is the only way to approve, typed
+text cannot. Each text also has `wt_edit:<batch>-<model>`: HAL sends the text back alone with a force-reply prompt, and the
+answer is queued as `testo <batch> <model>` + newline + text. The engine rewrites those drafts and sends a new list, which
+needs a new tap. The engine sends the approved drafts one a minute, at most 30 a day, skips any draft changed or answered
+after the approval, never retries a mail whose outcome is unknown, and stops at the first refusal by Gmail.
+
 ## `/segui` — follow a call, prize or contest
 
 `/segui <link or pasted text>` (aliases `/follow`, `/opportunita`, `/opportunity`). Same path as a forwarded channel

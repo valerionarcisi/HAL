@@ -4082,7 +4082,7 @@ class TestStatisticheCommand(unittest.TestCase):
         sent = []
         with patch.object(hal, "tg_send", side_effect=lambda *a, **k: sent.append(a[0])):
             hal._cmd_aiuto("", {}, [])
-        self.assertIn("/statistiche", sent[0])
+        self.assertTrue(any("/statistiche" in s for s in sent))
 
     def test_not_configured(self):
         sent = []
@@ -4440,6 +4440,91 @@ class TestBandiPropostaCommands(unittest.TestCase):
         with patch.object(hal, "tg_send", side_effect=lambda *a, **k: sent.append(a[0])):
             hal._cmd_aiuto("", {}, [])
         self.assertTrue(any("/bandi" in s and "/proposta" in s for s in sent))
+
+
+class TestInviaCommand(unittest.TestCase):
+    def _run(self, call, result=(True, None)):
+        sent = []
+        with patch.object(hal, "tg_send", side_effect=lambda *a, **k: sent.append(a[0])), \
+             patch.object(hal, "tg_answer_callback") as answer, patch.object(hal, "tg_edit_message") as edit, \
+             patch.object(hal, "enqueue_radar_request", return_value=result) as enq:
+            call()
+        return sent, enq, answer, edit
+
+    def _tap(self, data, result=(True, None)):
+        update = {"update_id": 1, "callback_query": {"id": "c1", "data": data, "message": {"message_id": 7}}}
+        with patch.object(hal, "tg_get_updates", return_value=[update]):
+            return self._run(lambda: hal.process_callbacks({"last_offset": 0}, set()), result)
+
+    def test_command_only_asks_for_the_preview(self):
+        sent, enq, _, _ = self._run(lambda: hal._cmd_invia("", {}, []))
+        enq.assert_called_once_with("sponsor_send", "")
+        self.assertIn("senza il tuo ok", sent[0])
+
+    def test_stop(self):
+        _, enq, _, _ = self._run(lambda: hal._cmd_invia("Ferma", {}, []))
+        enq.assert_called_once_with("sponsor_send", "ferma")
+
+    def test_command_text_can_never_approve(self):
+        for text in ("si 3", "tutte", "no 3"):
+            sent, enq, _, _ = self._run(lambda: hal._cmd_invia(text, {}, []))
+            enq.assert_not_called()
+            self.assertIn("/invia ferma", sent[0])
+
+    def test_buttons_queue_the_answer_for_that_batch(self):
+        for data, payload in (("wt_send:12", "si 12"), ("wt_no:12", "no 12")):
+            _, enq, _, edit = self._tap(data)
+            enq.assert_called_once_with("sponsor_send", payload)
+            edit.assert_called_once()
+            self.assertEqual(edit.call_args.args[0], 7)
+
+    def test_bad_batch_is_refused(self):
+        _, enq, _, _ = self._tap("wt_send:1 x")
+        enq.assert_not_called()
+
+    def test_database_error_keeps_the_buttons(self):
+        sent, _, _, edit = self._tap("wt_send:12", (False, "timeout"))
+        self.assertEqual(sent, [hal._HOUSE_ERROR_TEXT["timeout"]])
+        edit.assert_not_called()
+
+    MODEL = "📡 Radar\n📝 Modello 2 di 3\n\nA chi:\n• Alfa\n\nOggetto: Un corto\n\nBuongiorno,\n\nCiao <b> & [frase su misura]."
+
+    def _update(self, **update):
+        with patch.object(hal, "tg_get_updates", return_value=[{"update_id": 1, **update}]), \
+             patch.object(hal, "handle_free_text") as free, patch.object(hal, "save_state"):
+            return (*self._run(lambda: hal.process_callbacks({"last_offset": 0}, set())), free)
+
+    def test_edit_button_gives_back_the_bare_text(self):
+        sent, enq, *_ = self._update(callback_query={"id": "c2", "data": "wt_edit:12-2", "message": {"message_id": 7, "text": self.MODEL}})
+        self.assertEqual(sent[0], "Oggetto: Un corto\n\nBuongiorno,\n\nCiao <b> & [frase su misura].")
+        self.assertTrue(sent[1].startswith("✏️ Modello 2, lista 12."))
+        enq.assert_not_called()
+
+    def _write(self, text, **extra):
+        return self._update(message={"text": text, "chat": {"id": hal.TELEGRAM_CHAT_ID}, **extra})
+
+    def test_reply_queues_the_new_text_as_written(self):
+        hal._mail_edit["time"] = 0
+        _, enq, _, _, free = self._write("Buongiorno,\n\nTesto Nuovo", reply_to_message={"text": "✏️ Modello 2, lista 12.\nCopia"})
+        enq.assert_called_once_with("sponsor_send", "testo 12 2\nBuongiorno,\n\nTesto Nuovo")
+        free.assert_not_called()
+
+    def test_pasted_text_works_without_the_reply_only_after_the_tap(self):
+        hal._mail_edit.update(batch="12", model="2", time=hal.time.time())
+        _, enq, *_ = self._write("Oggetto: X\n\nCiao")
+        enq.assert_called_once_with("sponsor_send", "testo 12 2\nOggetto: X\n\nCiao")
+        _, enq, *_, free = self._write("Oggetto: X\n\nCiao")
+        enq.assert_not_called()
+        free.assert_called_once()
+
+    def test_another_chat_cannot_edit(self):
+        _, enq, *_ = self._update(message={"text": "ciao", "chat": {"id": 99}, "reply_to_message": {"text": "✏️ Modello 2, lista 12."}})
+        enq.assert_not_called()
+
+    def test_plain_phrase_does_not_reach_it(self):
+        self.assertNotIn("/invia", hal._PHRASE_COMMANDS)
+        spec = next(c for c in hal.COMMANDS if c["canonical"] == "/invia")
+        self.assertIn("/send", spec["aliases"])
 
 
 class TestRegioneCommand(unittest.TestCase):

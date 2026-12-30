@@ -10125,6 +10125,76 @@ def _cmd_proposta(arg, state, excludes):
                                            else "te la mando qui entro un minuto."))
 
 
+def _cmd_invia(arg, state, excludes):
+    word = (arg or "").strip().lower()
+    if word not in ("", "ferma"):
+        tg_send("✉️ Scrivi:\n/invia (rivedi modelli e destinatari, poi dai l'ok)\n/invia ferma (interrompi un invio in corso)")
+        return
+    ok, kind = enqueue_radar_request("sponsor_send", word)
+    if not ok:
+        tg_send(_HOUSE_ERROR_TEXT.get(kind, _HOUSE_ERROR_TEXT["unavailable"]))
+        return
+    tg_send("✉️ Mi fermo entro un minuto." if word else
+            "✉️ Leggo le bozze. Tra un paio di minuti ti mando i modelli e la lista: non parte niente senza il tuo ok.")
+
+
+_MAIL_EDIT_PROMPT = re.compile(r"✏️ Modello (\d+), lista (\d+)\.")
+_MAIL_EDIT_TTL = 3600
+_mail_edit = {"batch": None, "model": None, "time": 0}  # last text being edited; main thread only
+
+
+def start_mail_edit(target, text, cb_id):
+    """«✏️ Modifica» under a model: send its text back alone, so it can be copied, changed and sent as a normal message."""
+    ids = re.fullmatch(r"(\d+)-(\d+)", target)
+    start = (text or "").find("Oggetto: ")
+    if not ids or start < 0:
+        tg_answer_callback(cb_id, "⚠️ Errore")
+        return
+    batch, model = ids.groups()
+    _mail_edit.update(batch=batch, model=model, time=time.time())
+    tg_answer_callback(cb_id, "✏️ Ecco il testo")
+    tg_send(text[start:], parse_mode=None)
+    tg_send(f"✏️ Modello {model}, lista {batch}.\nCopia il testo qui sopra, cambialo e mandamelo come risposta. "
+            "Lascia [frase su misura] dov'è: lì va la frase di ogni azienda. Per il grassetto: *parola*.\n"
+            "Poi ti rimando tutto e decidi se inviare.",
+            reply_markup={"force_reply": True, "input_field_placeholder": "Incolla qui il testo modificato"}, parse_mode=None)
+
+
+def handle_mail_edit(msg):
+    """The rewritten text of a model: a reply to the prompt, or a message starting with «Oggetto:» soon after the tap."""
+    text = msg.get("text") or ""
+    prompt = _MAIL_EDIT_PROMPT.match((msg.get("reply_to_message") or {}).get("text") or "")
+    if prompt:
+        model, batch = prompt.groups()
+    elif text.lower().startswith("oggetto:") and time.time() - _mail_edit["time"] < _MAIL_EDIT_TTL:
+        model, batch = _mail_edit["model"], _mail_edit["batch"]
+    else:
+        return False
+    ok, kind = enqueue_radar_request("sponsor_send", f"testo {batch} {model}\n{text}")
+    if not ok:
+        tg_send(_HOUSE_ERROR_TEXT.get(kind, _HOUSE_ERROR_TEXT["unavailable"]))
+        return True
+    _mail_edit["time"] = 0
+    tg_send("✏️ Ricevuto. Aggiorno le bozze e ti rimando la lista: non parte niente senza il tuo ok.")
+    return True
+
+
+def handle_mail_batch_callback(action, batch, cb_id, msg_id):
+    """The owner's yes or no on a batch of drafts proposed by the radar engine. HAL only queues the answer."""
+    if not batch.isdigit():
+        tg_answer_callback(cb_id, "⚠️ Errore")
+        return
+    yes = action == "wt_send"
+    ok, kind = enqueue_radar_request("sponsor_send", f"{'si' if yes else 'no'} {batch}")
+    if not ok:  # the buttons stay, so the tap can be repeated
+        tg_answer_callback(cb_id, "⚠️ Non riuscito")
+        tg_send(_HOUSE_ERROR_TEXT.get(kind, _HOUSE_ERROR_TEXT["unavailable"]))
+        return
+    tg_answer_callback(cb_id, "✅ Ricevuto" if yes else "❌ Annullato")
+    if msg_id:
+        tg_edit_message(msg_id, "✅ Ok ricevuto: comincio entro un minuto." if yes else "❌ Non invio niente.")
+
+
 # =============================================================================
 # SCRIPT TRANSLATION (/copione): Drive or chat PDF -> bilingual PDF on Drive
 # =============================================================================
@@ -12578,6 +12648,9 @@ COMMANDS = [
     {"canonical": "/proposta", "aliases": ["/proposal"], "handler": _cmd_proposta,
      "group": "Contatti film", "args": "<n> [bozze]",
      "desc": "Legge una proposta per un bando in arrivo; con «bozze» prepara le mail alle case (da approvare)"},
+    {"canonical": "/invia", "aliases": ["/send"], "handler": _cmd_invia,
+     "group": "Contatti film", "args": "[ferma]",
+     "desc": "Rivedi le mail pronte e inviale col tuo ok; «ferma» interrompe l'invio"},
     {"canonical": "/segui", "aliases": ["/follow", "/opportunita", "/opportunity"], "handler": _cmd_segui, "raw_arg": True,
      "group": "Contatti film", "args": "<link o testo>",
      "desc": "Segue un bando, premio o concorso: lo abbina ai tuoi progetti e ti avvisa prima della scadenza"},
@@ -12639,6 +12712,9 @@ def _cmd_aiuto(arg, state, excludes):
         cmds = groups.get(section, [])
         if not cmds:
             continue
+        if section == "Stato & manutenzione":  # one message would exceed Telegram's 4096 characters
+            tg_send("\n".join(lines))
+            lines = ["🤖 <b>HAL — altri comandi</b>"]
         lines.append(f"\n{emoji.get(section, '•')} <b>{section}</b>")
         for c in cmds:
             # HTML-escape the args placeholder: it contains literal `<nome>` etc.
@@ -13231,6 +13307,14 @@ def process_callbacks(state, excludes):
                 continue
 
             action, path_hash = data.split(":", 1)
+
+            if action in ("wt_send", "wt_no"):
+                handle_mail_batch_callback(action, path_hash, cb_id, msg_id)
+                continue
+            if action == "wt_edit":
+                start_mail_edit(path_hash, cb.get("message", {}).get("text"), cb_id)
+                continue
+
             video_path = find_path_by_hash(state, path_hash)
 
             # /scarica callbacks: film pick, release pick, pagination, grab, cancel.
@@ -13959,6 +14043,8 @@ def process_callbacks(state, excludes):
                 # Unknown slash commands trigger a "did you mean?" reply, so we
                 # never silently fall through to free-text search on a typo.
                 dispatch_command(msg["text"].strip(), state, excludes)
+            elif handle_mail_edit(msg):
+                pass
             elif handle_oauth_return(msg["text"], msg.get("message_id")):
                 # Google's consent return address: never treated as a film link.
                 pass
