@@ -213,7 +213,7 @@ HAL tiene l'accesso in `/config/secrets/gdrive_token.json` (mai in git, mai nei 
 | `/regione <regione>` | `/region` | Production houses the radar knows in a region: listed by the regional film commission, seat in the region, or winners of the regional fund, the most active first. HAL only queues the request; the radar engine replies in the chat |
 | `/bandi` | `/calls` | Regional film calls open now and forecast for the next months that fit the owner's projects (radar engine replies) |
 | `/proposta <n> [bozze]` | `/proposal` | Read a lead-time proposal for an upcoming call (target houses, angle, pitch); with `bozze` the engine drafts emails to those houses, to approve in the admin |
-| `/invia [ferma]` | `/send` | Review the emails the radar engine has drafted (each text once, plus the recipients) and send them after one tap on "Invia"; "Modifica" lets you rewrite a text by sending it back as a normal message; `ferma` stops a run in progress. HAL only queues the request; the engine sends |
+| `/invia [ferma]` | `/send` | Review the emails the radar engine has drafted (one message per series of mails, each with its own buttons) and send a series with one tap on "Invia"; "Modifica" lets you rewrite a text by sending it back as a normal message; `ferma` stops a run in progress. HAL only queues the request; the engine sends |
 | `/statistiche` | `/stats`, `/analytics`, `/report` | Blog analytics report (also sent automatically every Monday; needs `BLOG_ANALYTICS_TOKEN`) |
 | `/falliti` | `/failed` | List failed videos, with a "Retry all" inline button |
 | `/esclusi` | `/excludes` | List excluded folders |
