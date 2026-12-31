@@ -12665,8 +12665,8 @@ COMMANDS = [
      "group": "Contatti film", "args": "<regione>",
      "desc": "Case di produzione note in una regione (film commission, sede, fondi regionali)"},
     {"canonical": "/conosco", "aliases": ["/know", "/whoiknow"], "handler": _cmd_conosco, "raw_arg": True,
-     "group": "Contatti film", "args": "[casa o persona|case|migliori]",
-     "desc": "Chi conosci su Instagram in una casa; «case»: quelle che raggiungi tramite qualcuno; «migliori»: i legami più utili"},
+     "group": "Contatti film", "args": "[casa o persona|cosa fa|case|migliori]",
+     "desc": "Chi conosci su Instagram in una casa, o chi fa una cosa (corti, doc, registi…); «case»: quelle che raggiungi tramite qualcuno; «migliori»: i legami più utili"},
 
     # Help (defined last so it can introspect the others)
     {"canonical": "/aiuto", "aliases": ["/help", "/?"], "handler": None,
@@ -12853,6 +12853,9 @@ _PHRASE_HOUSES_RE = re.compile(r"\b(?:case|casa di produzione|produttor[ei]|prod
 # "chi conosco alla Fabbrica Film?" keeps the name as typed; "quali case conosco tramite qualcuno?" asks for the list.
 _PHRASE_KNOW_AT_RE = re.compile(r"^chi conosco\s+(?:(?:a|ad|in|da|di|alla|allo|al|all'|nella|nel|presso)(?:\s+|(?<=')))?(\S.*)$", re.IGNORECASE)
 _PHRASE_KNOWN_HOUSES_RE = re.compile(r"^(?:(?:quali|che) )?case (?:di produzione )?(?:che )?conosco\b")
+# "quali case conosco che fanno corti?", "quali registi conosco?": the radar filters its contacts by what they do.
+_PHRASE_KNOWN_HOUSES_DOING_RE = re.compile(r"\bche (?:fa|fanno|si occupano di|producono|distribuiscono) \S")
+_PHRASE_KNOWN_JOBS_RE = re.compile(r"^(?:quali|che) (registi|produttori|sceneggiatori|montatori|attori|compositori|scenografi|distributori|festival|direttori della fotografia) conosco\b")
 _PHRASE_SUBS_RE = re.compile(r"\b(?:subs?|sottotitol[oi])\b")
 _PHRASE_SYNC_RE = re.compile(r"\b(?:r?i?allinea\w*|sincronizz\w+|sistema\w*|sfasat[oi]|fuori (?:tempo|sync|sincrono)|"
                              r"in (?:ritardo|anticipo))\b")
@@ -13194,7 +13197,10 @@ def understand_phrase(text, library, calls=()):
                 return _phrase_run("/regione", region)
 
     if _PHRASE_KNOWN_HOUSES_RE.search(folded):
-        return _phrase_run("/conosco", "case")
+        return _phrase_run("/conosco", text.strip(" ?!.") if _PHRASE_KNOWN_HOUSES_DOING_RE.search(folded) else "case")
+    known_jobs = _PHRASE_KNOWN_JOBS_RE.match(folded)
+    if known_jobs:
+        return _phrase_run("/conosco", known_jobs.group(1))
     known = _PHRASE_KNOW_AT_RE.match(text)
     if known:
         return _phrase_run("/conosco", known.group(1))

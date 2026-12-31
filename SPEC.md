@@ -643,11 +643,14 @@ characters, may be empty). The radar engine answers in the same chat from its pr
 
 - a company or person name → the owner's link with it, who they know there, and whether it was already written to;
 - `case` → the companies reachable through a person, with possible namesakes listed apart;
+- what someone does (`corti`, `doc`, `registi`, `distribuzione`, `corti e animazione`…) → the contacts tagged with all of it, with
+  unproven tags listed apart; an exact company name wins over a tag;
 - `migliori` → the most useful connections, with the companies already contacted listed apart;
 - empty → totals and usage.
 
 Every link carries a confidence (certo, probabile, da verificare). The command is read-only: HAL stores and logs no contact
-data, and the engine sends no message and follows nobody. Phrases: "chi conosco alla …?" and "quali case conosco …?".
+data, and the engine sends no message and follows nobody. Phrases: "chi conosco alla …?",
+"chi conosco che fa corti?", "quali registi conosco?" and "quali case conosco …?".
 
 ## `/invia` — approve and send the drafted emails
 

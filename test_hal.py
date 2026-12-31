@@ -10966,6 +10966,9 @@ class TestUnderstandPhrase(unittest.TestCase):
         self.assertRuns("chi conosco in Anima Film", "/conosco", "Anima Film")
         self.assertRuns("quali case conosco tramite qualcuno?", "/conosco", "case")
         self.assertRuns("che case di produzione conosco", "/conosco", "case")
+        self.assertRuns("chi conosco che fa corti?", "/conosco", "che fa corti")
+        self.assertRuns("quali case conosco che fanno documentari?", "/conosco", "quali case conosco che fanno documentari")
+        self.assertRuns("quali registi conosco?", "/conosco", "registi")
 
     def test_download_requests_ask_first(self):
         for text in ("scaricami Paterson", "mi trovi Paterson?", "puoi scaricare Paterson", "vorrei vedere Paterson",
