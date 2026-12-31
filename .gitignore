@@ -26,3 +26,6 @@ secrets/
 
 # Course audio and transcripts (personal use only)
 lezioni/
+
+# Local Claude Code settings: machine paths and permissions, never public
+.claude/settings.local.json
