@@ -4550,6 +4550,11 @@ class TestRegioneCommand(unittest.TestCase):
         enq.assert_called_once_with("friuli venezia giulia")
         self.assertIn("friuli venezia giulia", sent[0])
 
+    def test_region_with_a_category_goes_as_typed(self):
+        sent, enq = self._run("toscana corti")
+        enq.assert_called_once_with("toscana corti")
+        self.assertIn("toscana corti", sent[0])
+
     def test_database_error_is_reported(self):
         sent, _ = self._run("toscana", (False, "timeout"))
         self.assertEqual(sent[0], hal._HOUSE_ERROR_TEXT["timeout"])
@@ -4564,6 +4569,31 @@ class TestRegioneCommand(unittest.TestCase):
         with patch.object(hal, "tg_send", side_effect=lambda *a, **k: sent.append(a[0])):
             hal._cmd_aiuto("", {}, [])
         self.assertTrue(any("/regione" in s for s in sent))
+
+
+class TestMotoreCommand(unittest.TestCase):
+    def test_queues_the_question_and_says_what_silence_means(self):
+        with patch.object(hal, "tg_send") as send, patch.object(hal, "enqueue_radar_request", return_value=(True, None)) as enq:
+            hal._cmd_motore("", {}, [])
+        enq.assert_called_once_with("engine")
+        self.assertIn("è fermo", send.call_args.args[0])
+
+    def test_database_error_is_reported(self):
+        for kind in ("not_configured", "timeout"):
+            with patch.object(hal, "tg_send") as send, patch.object(hal, "enqueue_radar_request", return_value=(False, kind)):
+                hal._cmd_motore(None, {}, [])
+            send.assert_called_once_with(hal._HOUSE_ERROR_TEXT[kind])
+
+    def test_aliases_typos_and_help(self):
+        for name in ("/motore", "/engine", "/ricerca"):
+            with patch.object(hal, "enqueue_radar_request", return_value=(True, None)) as enq, patch.object(hal, "tg_send"):
+                self.assertTrue(hal.dispatch_command(name, {}, []))
+            enq.assert_called_once_with("engine")
+        self.assertEqual(hal._suggest_command("/motre"), "/motore")
+        with patch.object(hal, "tg_send") as send:
+            hal._cmd_aiuto("", {}, [])
+        self.assertTrue(any("/motore" in c.args[0] for c in send.call_args_list))
+        self.assertTrue(all(len(c.args[0]) <= 4096 for c in send.call_args_list))
 
 
 class TestConoscoCommand(unittest.TestCase):
@@ -10959,6 +10989,15 @@ class TestUnderstandPhrase(unittest.TestCase):
         self.assertRuns("case di produzione in Toscana", "/regione", "toscana")
         self.assertRuns("conosci qualche produttore in Friuli-Venezia Giulia?", "/regione", "friuli venezia giulia")
         self.assertRuns("che case ci sono in Valle d'Aosta", "/regione", "valle d'aosta")
+
+    def test_region_questions_keep_what_the_houses_do(self):
+        self.assertRuns("case che fanno corti in Toscana", "/regione", "toscana corti")
+        self.assertRuns("produttori di documentari e cortometraggi nel Lazio", "/regione", "lazio corti documentari")
+
+    def test_engine_questions(self):
+        for text in ("il motore è acceso?", "la ricerca continua è attiva?", "come sta il motore?", "cosa ha trovato il radar?", "motore"):
+            with self.subTest(text):
+                self.assertRuns(text, "/motore")
 
     def test_who_do_i_know_questions(self):
         self.assertRuns("chi conosco alla Fabbrica Film?", "/conosco", "Fabbrica Film")

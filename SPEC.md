@@ -257,7 +257,7 @@ Type any text in Telegram to search. Handles dots/underscores in filenames (e.g.
 
 A message with no slash and no link goes to `handle_free_text()` (main thread). `understand_phrase(text, library, calls)` is pure: local regex rules, no LLM, no network. It returns `{question, run, options}`, or `None` when the text is not a request it knows (→ `propose_for_text`).
 
-- **`run: true`** — the command only reads, so it starts at once: `/costi`, `/coda`, `/lista`, `/falliti`, `/stato`, `/aiuto`, `/bandi`, `/regione`, `/conosco`, `/copione` (its list), `/lezioni`, `/statistiche`, `/segui info`, and `/sub` only when the phrase names subtitles and a title.
+- **`run: true`** — the command only reads, so it starts at once: `/costi`, `/coda`, `/lista`, `/falliti`, `/stato`, `/aiuto`, `/bandi`, `/regione`, `/conosco`, `/motore`, `/copione` (its list), `/lezioni`, `/statistiche`, `/segui info`, and `/sub` only when the phrase names subtitles and a title.
 - **`run: false`** — the options become buttons (`nl_go:<key>:<i>`, `nl_cancel:<key>`), stored for 2 days in `requests.json → pending_phrases`. A tap removes the entry first, so a second tap does nothing. No options = HAL only asks for the missing title.
 - **Same code path** — `_run_phrase_option` calls the handler from the `COMMANDS` registry. `_PHRASE_COMMANDS` is the closed list of reachable commands; `/reset`, `/ritraduci` and `/pulisci` are not in it because they delete without asking.
 - **Titles** — `library_index()` lists film and series folders. A message that is itself a library title is never read as a request ("CODA", "Trova l'infiltrato"). Library commands get the folder name as query; `SxxEyy` narrows it to one file (an episode that is not there is said, never widened to the series); a year picks between films with the same title. If the title is unknown, HAL says so and offers `/scarica`.
@@ -635,6 +635,15 @@ up within a minute, reads the site, extracts emails (with MX check), Instagram a
 people, stores the house and replies in the same chat with what it found.
 
 Failure kinds shown to the user: `not_configured`, `unauthorized`, `timeout`, `unavailable`.
+
+## `/regione` and `/motore` — ask the radar engine
+
+`/regione <region> [what they do]` queues one `region` row with the text as typed (max 60 characters). The engine tells the region
+from the categories itself (`toscana corti`, `corti e doc in Friuli`), lists the houses that have all of them and keeps the
+unproven ones apart; an unknown region gets a usage message. `/motore` (aliases `/engine`, `/ricerca`) queues one `engine` row
+with no payload: last step of the search, what it found in 24 hours, jobs stuck on an error. HAL reads nothing from that
+database, so it cannot tell by itself that the engine is down: its reply says that silence for two minutes means it is.
+Phrases: "case che fanno corti in Toscana", "il motore è acceso?", "cosa ha trovato il radar?".
 
 ## `/conosco` — who do I know at a company
 

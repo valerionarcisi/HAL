@@ -10072,13 +10072,23 @@ def _cmd_casa(arg, state, excludes):
 def _cmd_regione(arg, state, excludes):
     region = (arg or "").strip()
     if not region:
-        tg_send("🗺️ Scrivi la regione, ad esempio:\n/regione toscana\n/regione friuli venezia giulia")
+        tg_send("🗺️ Scrivi la regione e, se vuoi, cosa fanno le case:\n/regione toscana\n/regione toscana corti\n"
+                "/regione friuli venezia giulia documentari")
         return
     ok, kind = enqueue_region_request(region[:60])
     if not ok:
         tg_send(_HOUSE_ERROR_TEXT.get(kind, _HOUSE_ERROR_TEXT["unavailable"]))
         return
     tg_send(f"🗺️ Chiedo al motore le case di {html.escape(region[:60])}. Ti rispondo qui entro un minuto.")
+
+
+def _cmd_motore(arg, state, excludes):
+    """Is the radar's search running, and what did it find? Only queues the question: the engine answers if it is alive."""
+    ok, kind = enqueue_radar_request("engine")
+    if not ok:
+        tg_send(_HOUSE_ERROR_TEXT.get(kind, _HOUSE_ERROR_TEXT["unavailable"]))
+        return
+    tg_send("🔎 Chiedo al motore come sta. Se tra due minuti non ha risposto, è fermo.")
 
 
 def _cmd_conosco(arg, state, excludes):
@@ -12662,8 +12672,11 @@ COMMANDS = [
      "group": "Contatti film", "args": "<link o testo>",
      "desc": "Segue un bando, premio o concorso: lo abbina ai tuoi progetti e ti avvisa prima della scadenza"},
     {"canonical": "/regione", "aliases": ["/region"], "handler": _cmd_regione,
-     "group": "Contatti film", "args": "<regione>",
-     "desc": "Case di produzione note in una regione (film commission, sede, fondi regionali)"},
+     "group": "Contatti film", "args": "<regione> [cosa fanno]",
+     "desc": "Case di produzione note in una regione; aggiungi corti, documentari, animazione… per vedere solo chi li fa"},
+    {"canonical": "/motore", "aliases": ["/engine", "/ricerca"], "handler": _cmd_motore,
+     "group": "Contatti film", "args": "",
+     "desc": "La ricerca di case e bandi è accesa? Cosa ha trovato nelle ultime 24 ore"},
     {"canonical": "/conosco", "aliases": ["/know", "/whoiknow"], "handler": _cmd_conosco, "raw_arg": True,
      "group": "Contatti film", "args": "[casa o persona|cosa fa|case|migliori]",
      "desc": "Chi conosci su Instagram in una casa, o chi fa una cosa (corti, doc, registi…); «case»: quelle che raggiungi tramite qualcuno; «migliori»: i legami più utili"},
@@ -12806,7 +12819,7 @@ _PHRASE_TITLES_MAX = 10
 # on purpose: they delete things without asking first.
 _PHRASE_COMMANDS = ("/costi", "/coda", "/lista", "/falliti", "/stato", "/aiuto", "/bandi", "/regione", "/copione",
                     "/lezioni", "/statistiche", "/sub", "/scarica", "/regista", "/sincronizza", "/traduci", "/subeng", "/cancella", "/rimuovi",
-                    "/scansiona", "/segui", "/conosco")
+                    "/scansiona", "/segui", "/conosco", "/motore")
 
 _PHRASE_REGIONS = ("abruzzo", "alto adige", "basilicata", "calabria", "campania", "emilia romagna",
                    "friuli venezia giulia", "lazio", "liguria", "lombardia", "marche", "molise", "piemonte", "puglia",
@@ -12828,6 +12841,8 @@ _PHRASE_READS = tuple((command, re.compile(pattern)) for command, pattern in (
     ("/lezioni", r"^(?:le )?lezioni$|\b(?:mandami|dammi|mostrami|che|quali|quante|ci sono)\b.*\blezion[ei]\b"),
     ("/statistiche", r"^(?:le )?statistiche(?: del (?:blog|sito))?$|"
                      r"\b(?:mandami|dammi|mostrami|come vanno|quali sono)\b.*\bstatistiche\b"),
+    ("/motore", r"^(?:il )?motore$|\b(?:motore|radar|ricerca (?:continua|(?:delle )?case))\b.*\b(?:accesa|acceso|attiv[oa]|ferm[oa]|gira|funziona|va)\b|"
+                r"\b(?:accesa|acceso|attiv[oa]|come sta|cosa ha trovato)\b.*\b(?:motore|radar|ricerca)\b"),
     ("/bandi", r"^(?:i )?bandi\b|\b(?:che|quali|ci sono|c e|hai|mostrami|dimmi|qualche|nuovi|prossimi)\b.*\bband[oi]\b"),
 ))
 # Calls the radar follows. Words too common to tell which call a phrase is about:
@@ -12850,6 +12865,10 @@ _PHRASE_SMALL_TALK_RE = re.compile(
 _PHRASE_BARE_GET_RE = re.compile(r"^(?:scarica|scaricami|trova|trovami|cerca|cercami)(?: (?:un|il) film)?$")
 _PHRASE_PRIVATE_RE = re.compile(r"\S{20,}|\b(?:password|passwd|pin|token|chiave|codice|key)\b", re.IGNORECASE)
 _PHRASE_HOUSES_RE = re.compile(r"\b(?:case|casa di produzione|produttor[ei]|produttrici|produzioni)\b")
+# What the houses of a region do; the first word of each pair is the one the radar understands.
+_PHRASE_HOUSE_KINDS = tuple((word, re.compile(rf"\b(?:{rx})\b")) for word, rx in (
+    ("corti", r"cort[oi]|cortometragg[io]"), ("documentari", r"doc|documentar[io]"), ("lungometraggi", r"lung(?:o|hi)|lungometragg[io]"),
+    ("animazione", r"animazion[ei]"), ("distribuzione", r"distribuzion[ei]|distribuiscono")))
 # "chi conosco alla Fabbrica Film?" keeps the name as typed; "quali case conosco tramite qualcuno?" asks for the list.
 _PHRASE_KNOW_AT_RE = re.compile(r"^chi conosco\s+(?:(?:a|ad|in|da|di|alla|allo|al|all'|nella|nel|presso)(?:\s+|(?<=')))?(\S.*)$", re.IGNORECASE)
 _PHRASE_KNOWN_HOUSES_RE = re.compile(r"^(?:(?:quali|che) )?case (?:di produzione )?(?:che )?conosco\b")
@@ -13194,7 +13213,8 @@ def understand_phrase(text, library, calls=()):
     if _PHRASE_HOUSES_RE.search(folded):
         for region in _PHRASE_REGIONS:
             if f" {_fold(region)} " in f" {folded} ":
-                return _phrase_run("/regione", region)
+                kinds = [word for word, rx in _PHRASE_HOUSE_KINDS if rx.search(folded)]
+                return _phrase_run("/regione", " ".join([region, *kinds]))
 
     if _PHRASE_KNOWN_HOUSES_RE.search(folded):
         return _phrase_run("/conosco", text.strip(" ?!.") if _PHRASE_KNOWN_HOUSES_DOING_RE.search(folded) else "case")
