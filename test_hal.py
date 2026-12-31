@@ -4287,18 +4287,22 @@ class TestMaybeSendAnalyticsReport(unittest.TestCase):
 
 
 class TestParseHouseArgs(unittest.TestCase):
-    def test_full_url_defaults_to_production(self):
+    def test_full_url_leaves_the_category_to_the_radar(self):
         self.assertEqual(hal.parse_house_args("https://www.visionifuture.it"),
-                         ("https://www.visionifuture.it", "walkie-talkie", None))
+                         ("https://www.visionifuture.it", "", None))
 
     def test_bare_domain_gets_https(self):
         self.assertEqual(hal.parse_house_args("visionifuture.it"),
-                         ("https://visionifuture.it", "walkie-talkie", None))
+                         ("https://visionifuture.it", "", None))
 
     def test_distribution_keyword_either_side(self):
-        self.assertEqual(hal.parse_house_args("visionifuture.it distribuzione")[1], "non-fa-ridere")
-        self.assertEqual(hal.parse_house_args("DIST visionifuture.it")[1], "non-fa-ridere")
-        self.assertEqual(hal.parse_house_args("visionifuture.it production")[1], "walkie-talkie")
+        self.assertEqual(hal.parse_house_args("visionifuture.it distribuzione")[1], "distribution")
+        self.assertEqual(hal.parse_house_args("DIST visionifuture.it")[1], "distribution")
+        self.assertEqual(hal.parse_house_args("visionifuture.it production")[1], "production")
+
+    def test_words_inside_the_address_are_not_a_category(self):
+        for url in ["https://aurora-production.com/", "aurora.production.it", "https://casa.it/distribuzione"]:
+            self.assertEqual(hal.parse_house_args(url)[1:], ("", None), url)
 
     def test_markdown_link_and_trailing_punctuation(self):
         url, _, err = hal.parse_house_args("[www.visionifuture.it](https://www.visionifuture.it).")
@@ -4325,7 +4329,7 @@ class TestEnqueueHouseRequest(unittest.TestCase):
              patch.object(hal.urllib.request, "urlopen", side_effect=side_effect) as m, \
              self.assertLogs("hal", level="DEBUG") as logs:
             hal.log.info("sentinel")
-            result = hal.enqueue_house_request("https://www.visionifuture.it", "walkie-talkie")
+            result = hal.enqueue_house_request("https://www.visionifuture.it", "distribution")
         for line in logs.output:
             self.assertNotIn(self.TOKEN, line)
         return result, m
@@ -4340,7 +4344,8 @@ class TestEnqueueHouseRequest(unittest.TestCase):
         sent = json.loads(req.data)
         stmt = sent["requests"][0]["stmt"]
         self.assertIn("INSERT INTO radar_requests", stmt["sql"])
-        self.assertEqual([a["value"] for a in stmt["args"]], ["walkie-talkie", "https://www.visionifuture.it"])
+        self.assertEqual([a["value"] for a in stmt["args"]], ["distribution", "https://www.visionifuture.it"])
+        self.assertNotIn("project", stmt["sql"])
 
     def test_not_configured_makes_no_request(self):
         (ok, err), m = self._enqueue([], configured=False)
@@ -4668,8 +4673,14 @@ class TestCasaCommand(unittest.TestCase):
 
     def test_happy_path_queues_and_confirms(self):
         sent, enq = self._run("visionifuture.it")
-        enq.assert_called_once_with("https://visionifuture.it", "walkie-talkie")
+        enq.assert_called_once_with("https://visionifuture.it", "")
         self.assertIn("visionifuture.it", sent[0])
+        self.assertNotIn("Walkie", sent[0])
+
+    def test_instagram_profile_says_it_looks_for_the_site(self):
+        sent, enq = self._run("https://www.instagram.com/casarossa?dmpr=abc==")
+        enq.assert_called_once_with("https://www.instagram.com/casarossa?dmpr=abc==", "")
+        self.assertIn("cerco il sito di @casarossa", sent[0])
 
     def test_each_failure_kind_has_its_own_message(self):
         texts = set()
@@ -10527,9 +10538,9 @@ class TestLinkRouter(_LinkFlowFixture):
         links, note = hal.links_in_text("guarda https://a.example/x e https://b.example/y. per WT")
         self.assertEqual(links, ["https://a.example/x", "https://b.example/y"])
         self.assertEqual(note, "guarda e per WT")
-        self.assertEqual(hal.route_project_hint(note), "walkie-talkie")
-        self.assertEqual(hal.route_project_hint("per NFR"), "non-fa-ridere")
-        self.assertIsNone(hal.route_project_hint("da vedere"))
+        self.assertEqual(hal.route_category_hint(note), "")
+        self.assertEqual(hal.route_category_hint("casa di distribuzione"), "distribuzione")
+        self.assertEqual(hal.route_category_hint("fa produzione"), "produzione")
 
     def test_several_links_one_question_each(self):
         self.assertTrue(hal.handle_pasted_link("https://a.example/x https://b.example/y"))
@@ -10585,7 +10596,6 @@ class TestLinkRouter(_LinkFlowFixture):
         self.assertEqual(entry["summary"], "Bando Premio Solinas 2027, scadenza 15/03")
         self.assertEqual([b["text"] for b in self.buttons()][0], "✓ 📌 Segui bando")
         self.assertIn("per WT", self.last_text())
-        self.assertEqual(entry["project"], "walkie-talkie")
 
     def test_house_site(self):
         hal.probe_link = self.page("<title>Tundra Film</title><p>Casa di produzione a Torino</p>")
@@ -10613,7 +10623,7 @@ class TestLinkRouter(_LinkFlowFixture):
     def test_instagram_without_login(self):
         hal.probe_link = self.page("<title>Instagram</title>")
         _, entry = self.route("https://www.instagram.com/tundrafilm/")
-        self.assertIn("Profilo Instagram @tundrafilm: senza login", entry["summary"])
+        self.assertIn("Profilo Instagram @tundrafilm: non si legge senza login, ma posso cercare il sito", entry["summary"])
         self.assertEqual(entry["order"][0], "house")
 
     def test_pdf_link_and_magnet_and_youtube(self):
@@ -10643,7 +10653,7 @@ class TestLinkRouter(_LinkFlowFixture):
 
     def pending(self, **kw):
         entry = {"url": "https://www.premiosolinas.it/concorsi/", "note": "", "context": "", "summary": "S",
-                 "best": "call", "order": ["call", "film", "house"], "project": None, "ts": time.time()}
+                 "best": "call", "order": ["call", "film", "house"], "ts": time.time()}
         entry.update(kw)
         self.requests["pending_routes"] = {"k": entry}
 
@@ -10661,20 +10671,25 @@ class TestLinkRouter(_LinkFlowFixture):
         enq.assert_called_once_with("Open call 20 novembre", ["https://www.premiosolinas.it/concorsi/"])
         self.assertIn("Ricevuto", self.sent[-1][0])
 
-    def test_house_button_asks_project_when_unknown(self):
+    def test_house_button_saves_at_once_without_asking_the_film(self):
         self.pending(url="https://tundrafilm.example/")
         with patch.object(hal, "enqueue_house_request", return_value=(True, None)) as enq:
             hal.handle_route_callback("rt_go", "k:house", "cb", 7)
-            enq.assert_not_called()
-            self.assertIn("Per quale film", self.last_text())
-            hal.handle_route_callback("rt_casa", "k:non-fa-ridere", "cb", 7)
-        enq.assert_called_once_with("https://tundrafilm.example/", "non-fa-ridere")
+        enq.assert_called_once_with("https://tundrafilm.example/", "")
+        self.assertFalse(any("Per quale film" in t[0] for t in self.sent))
+        self.assertNotIn("k", self.requests["pending_routes"])
 
-    def test_house_button_uses_note_project(self):
-        self.pending(url="https://tundrafilm.example/", project="walkie-talkie")
+    def test_house_button_uses_the_category_in_the_note(self):
+        self.pending(url="https://tundrafilm.example/", note="distribuzione")
         with patch.object(hal, "enqueue_house_request", return_value=(True, None)) as enq:
             hal.handle_route_callback("rt_go", "k:house", "cb", 7)
-        enq.assert_called_once_with("https://tundrafilm.example/", "walkie-talkie")
+        enq.assert_called_once_with("https://tundrafilm.example/", "distribution")
+
+    def test_old_film_buttons_still_save_the_house(self):
+        self.pending(url="https://tundrafilm.example/")
+        with patch.object(hal, "enqueue_house_request", return_value=(True, None)) as enq:
+            hal.handle_route_callback("rt_casa", "k:non-fa-ridere", "cb", 7)
+        enq.assert_called_once_with("https://tundrafilm.example/", "")
 
     def test_script_button_uses_copione_with_the_link(self):
         self.pending(url="https://site.example/Draft.pdf")

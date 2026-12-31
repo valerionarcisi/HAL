@@ -9887,44 +9887,45 @@ def maybe_send_analytics_report(state, now_local=None):
         log.error(f"analytics: scheduler error {type(e).__name__}: {e}", exc_info=True)
 
 
-HOUSE_DEFAULT_PROJECT = "walkie-talkie"
-HOUSE_PROJECT_WORDS = {
-    "produzione": "walkie-talkie", "production": "walkie-talkie", "prod": "walkie-talkie",
-    "distribuzione": "non-fa-ridere", "distribution": "non-fa-ridere", "dist": "non-fa-ridere",
+HOUSE_CATEGORY_WORDS = {
+    "produzione": "production", "production": "production", "prod": "production",
+    "distribuzione": "distribution", "distribution": "distribution", "dist": "distribution",
 }
 _HOUSE_URL_RE = re.compile(r"https?://[^\s<>()\[\]]+", re.IGNORECASE)
 _HOUSE_DOMAIN_RE = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>()\[\]]*)?", re.IGNORECASE)
 
 
 def parse_house_args(arg):
-    """Parse '/casa' arguments into (url, project, error).
+    """Parse '/casa' arguments into (url, category, error).
     error is None, 'missing' (no site given) or 'invalid' (not a usable http(s) site).
     Accepts a full URL, a bare domain or a Markdown link, plus an optional keyword
-    (produzione|distribuzione) that picks the film the house is meant for."""
+    (produzione|distribuzione). Without it category is "": the radar reads the site and decides."""
     text = (arg or "").strip()
     if not text:
-        return None, HOUSE_DEFAULT_PROJECT, "missing"
-    project = HOUSE_DEFAULT_PROJECT
-    for word in re.findall(r"[A-Za-z]+", text):
-        if word.lower() in HOUSE_PROJECT_WORDS:
-            project = HOUSE_PROJECT_WORDS[word.lower()]
+        return None, "", "missing"
+    category = ""
+    # Only the words around the address: "x-production.com" says nothing about the category.
+    around = _HOUSE_DOMAIN_RE.sub(" ", _HOUSE_URL_RE.sub(" ", text))
+    for word in re.findall(r"[A-Za-z]+", around):
+        if word.lower() in HOUSE_CATEGORY_WORDS:
+            category = HOUSE_CATEGORY_WORDS[word.lower()]
     match = _HOUSE_URL_RE.search(text)
     if match:
         raw = match.group(0)
     else:
         if "://" in text or ":" in text.split()[0] and not _HOUSE_DOMAIN_RE.match(text):
-            return None, project, "invalid"
+            return None, category, "invalid"
         found = _HOUSE_DOMAIN_RE.search(text)
         if not found:
-            only_keywords = all(w.lower() in HOUSE_PROJECT_WORDS for w in text.split())
-            return None, project, "missing" if only_keywords else "invalid"
+            only_keywords = all(w.lower() in HOUSE_CATEGORY_WORDS for w in text.split())
+            return None, category, "missing" if only_keywords else "invalid"
         raw = "https://" + found.group(0)
     raw = raw.rstrip(".,;:!?")
     parsed = urllib.parse.urlsplit(raw)
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in ("http", "https") or "." not in host or len(raw) > 300:
-        return None, project, "invalid"
-    return raw, project, None
+        return None, category, "invalid"
+    return raw, category, None
 
 
 def turso_execute(sql, args, timeout=10):
@@ -9986,12 +9987,13 @@ def followed_calls():
     return _followed_calls["titles"]
 
 
-def enqueue_house_request(url, project):
-    """Queue an 'add_house' request for the radar engine."""
+def enqueue_house_request(url, category=""):
+    """Queue an 'add_house' request for the radar engine. The house goes in the general catalogue, never tied to a film;
+    category is 'production', 'distribution' or "" (the engine decides from the site)."""
     if not (TURSO_DATABASE_URL and TURSO_AUTH_TOKEN):
         return False, "not_configured"
     return turso_execute(
-        "INSERT INTO radar_requests(kind, project, url) VALUES('add_house', ?, ?)", [project, url])
+        "INSERT INTO radar_requests(kind, payload, url) VALUES('add_house', ?, ?)", [category, url])
 
 
 def enqueue_opportunity_request(text, urls):
@@ -10042,24 +10044,29 @@ _HOUSE_ERROR_TEXT = {
 
 
 def _cmd_casa(arg, state, excludes):
-    url, project, error = parse_house_args(arg)
+    url, category, error = parse_house_args(arg)
     if error == "missing":
-        tg_send("🏠 Scrivi il sito della casa, ad esempio:\n"
+        tg_send("🏠 Mandami il sito della casa o il suo profilo Instagram, ad esempio:\n"
                 "/casa visionifuture.it\n"
                 "/casa visionifuture.it distribuzione\n"
-                "Di default la cerco come casa di produzione (Walkie Talkie).")
+                "Capisco da solo se è produzione o distribuzione; se lo scrivi tu, vale la tua parola.")
         return
     if error:
         tg_send("🤔 Non riconosco un sito in quel messaggio. Mandami l'indirizzo, ad esempio visionifuture.it.")
         return
-    ok, kind = enqueue_house_request(url, project)
+    ok, kind = enqueue_house_request(url, category)
     if not ok:
         tg_send(_HOUSE_ERROR_TEXT.get(kind, _HOUSE_ERROR_TEXT["unavailable"]))
         return
-    host = html.escape(urllib.parse.urlsplit(url).hostname or url)
-    film = "Non fa ridere (distribuzione)" if project == "non-fa-ridere" else "Walkie Talkie (produzione)"
-    tg_send(f"🏠 Ricevuto: cerco email, Instagram e LinkedIn di {host} per {film}. "
-            "Ti scrivo qui i risultati entro un minuto.")
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or url).lower()
+    social = _SOCIAL_PROFILE_HOSTS.get(host.removeprefix("www."))
+    handle = parsed.path.strip("/").split("/")[0]
+    if social in ("Instagram", "Facebook") and handle:
+        what = f"cerco il sito di @{html.escape(handle)} e la salvo"
+    else:
+        what = f"leggo {html.escape(host)} e la salvo"
+    tg_send(f"🏠 Ricevuto: {what} tra le case di produzione e distribuzione. Ti scrivo qui i contatti entro un paio di minuti.")
 
 
 def _cmd_regione(arg, state, excludes):
@@ -10209,7 +10216,7 @@ ROUTER_MODEL = os.environ.get("ROUTER_MODEL", "anthropic/claude-haiku-5.5").stri
 ROUTER_MAX_LINKS = 5
 _ROUTE_TTL = 2 * 86400
 _ROUTE_ORDER = ("film", "call", "house", "script")
-_ROUTE_LABELS = {"film": "🎬 Scarica film", "call": "📌 Segui bando", "house": "🏠 Aggiungi casa di produzione",
+_ROUTE_LABELS = {"film": "🎬 Scarica film", "call": "📌 Segui bando", "house": "🏠 Salva casa di cinema",
                  "script": "📝 Traduci copione"}
 _ROUTE_PAGE_CHARS = 3000
 _SOCIAL_PROFILE_HOSTS = {"instagram.com": "Instagram", "linkedin.com": "LinkedIn", "facebook.com": "Facebook",
@@ -10220,11 +10227,10 @@ _CALL_WORDS_RE = re.compile(
 _HOUSE_WORDS_RE = re.compile(
     r"\b(casa di produzione|produzioni|production company|productions?|film production|distribuzione|"
     r"distribution|sales agent|s\.?r\.?l\.?|we produce|produciamo|società di produzione)\b", re.IGNORECASE)
-_ROUTE_PROJECT_HINTS = (
-    (re.compile(r"\b(wt|walkie[\s-]*talkie|produzione|production)\b", re.IGNORECASE), "walkie-talkie"),
-    (re.compile(r"\b(nfr|non\s+fa\s+ridere|distribuzione|distribution)\b", re.IGNORECASE), "non-fa-ridere"),
+_ROUTE_CATEGORY_HINTS = (
+    (re.compile(r"\b(produzione|production)\b", re.IGNORECASE), "produzione"),
+    (re.compile(r"\b(distribuzione|distribution)\b", re.IGNORECASE), "distribuzione"),
 )
-_ROUTE_PROJECT_WORD = {"walkie-talkie": "produzione", "non-fa-ridere": "distribuzione"}
 
 
 def links_in_text(text):
@@ -10241,11 +10247,12 @@ def links_in_text(text):
     return links[:ROUTER_MAX_LINKS], re.sub(r"\s+", " ", rest).strip()
 
 
-def route_project_hint(note):
-    for pattern, project in _ROUTE_PROJECT_HINTS:
+def route_category_hint(note):
+    """The word Valerio wrote next to the link, or "" (then the radar decides from the site)."""
+    for pattern, word in _ROUTE_CATEGORY_HINTS:
         if pattern.search(note or ""):
-            return project
-    return None
+            return word
+    return ""
 
 
 def _route_order(best, allowed=("film", "call", "house")):
@@ -10445,7 +10452,7 @@ def _analyse_page(url, host, note, context):
     if site and (not text or generic or re.fullmatch(r"\s*(instagram|login|log in|accedi)\W*", text, re.I)):
         handle = urllib.parse.urlparse(url).path.strip("/").split("/")[0]
         return {"summary": f"Profilo {site}" + (f" @{html.escape(handle)}" if handle else "")
-                           + ": senza login non riesco a leggerlo", "best": "house",
+                           + (": non si legge senza login, ma posso cercare il sito della casa" if site != "Linktree" else ""), "best": "house",
                 "order": _route_order("house"), "url": url}
     return _from_text(url, text, site or host, note, context, prefix=f"Pagina {site or host}")
 
@@ -10519,8 +10526,7 @@ def do_route_link(url, note="", context="", msg_id=None):
     if analysis.get("blocked"):
         return _edit_or_send(msg_id, f"🛑 {analysis['summary']}")
     entry = {"url": url, "note": note, "context": context[:2000], "summary": analysis["summary"],
-             "best": analysis.get("best"), "order": analysis.get("order") or [],
-             "project": route_project_hint(note)}
+             "best": analysis.get("best"), "order": analysis.get("order") or []}
     log.info(f"router: host={_host_of(url) if url else '-'} best={entry['best']} order={','.join(entry['order'])}")
     key = _save_route(entry)
     _edit_or_send(msg_id, _route_text(entry), reply_markup=_route_markup(key, entry))
@@ -10545,7 +10551,7 @@ def handle_forwarded_message(msg):
 
 
 def handle_route_callback(action, rest, cb_id, msg_id):
-    """rt_go:<key>:<film|call|house|script>, rt_casa:<key>:<project>, rt_cancel:<key>.
+    """rt_go:<key>:<film|call|house|script>, rt_cancel:<key>. rt_casa is the old "which film?" button: it still saves the house.
     Each destination runs the code of its command; radar actions only queue a request."""
     key, _, choice = rest.partition(":")
     rs = load_requests()
@@ -10563,21 +10569,11 @@ def handle_route_callback(action, rest, cb_id, msg_id):
         return
     url, note, context = entry.get("url"), entry.get("note") or "", entry.get("context") or ""
     if action == "rt_casa" or (action == "rt_go" and choice == "house"):
-        project = choice if action == "rt_casa" else entry.get("project")
-        if project not in _ROUTE_PROJECT_WORD:
-            tg_answer_callback(cb_id, "🏠 Per quale film?")
-            if msg_id:
-                rows = [[{"text": "🎬 Walkie Talkie (produzione)", "callback_data": f"rt_casa:{key}:walkie-talkie"}],
-                        [{"text": "🎬 Non fa ridere (distribuzione)", "callback_data": f"rt_casa:{key}:non-fa-ridere"}],
-                        [{"text": "✖️ Lascia stare", "callback_data": f"rt_cancel:{key}"}]]
-                tg_edit_message(msg_id, f"🔗 {entry['summary']}\n🏠 Per quale film la cerco?",
-                                reply_markup={"inline_keyboard": rows})
-            return
         _drop_route(key)
         tg_answer_callback(cb_id, "🏠 Ok")
         if msg_id:
             tg_edit_message(msg_id, f"🔗 {entry['summary']}\n🏠 La passo al radar dei contatti.")
-        return _cmd_casa(f"{url} {_ROUTE_PROJECT_WORD[project]}", None, None)
+        return _cmd_casa(f"{url} {route_category_hint(note)}".strip(), None, None)
     if action != "rt_go" or choice not in _ROUTE_ORDER:
         tg_answer_callback(cb_id, "⚠️ Errore")
         return
@@ -12641,7 +12637,7 @@ COMMANDS = [
     # Film contacts
     {"canonical": "/casa", "aliases": ["/house", "/company"], "handler": _cmd_casa, "raw_arg": True,
      "group": "Contatti film", "args": "<sito> [produzione|distribuzione]",
-     "desc": "Aggiunge una casa di produzione/distribuzione e cerca dal suo sito email, Instagram e LinkedIn"},
+     "desc": "Salva una casa di produzione o distribuzione dal suo sito o profilo Instagram e ne cerca i contatti"},
     {"canonical": "/bandi", "aliases": ["/calls"], "handler": _cmd_bandi,
      "group": "Contatti film", "args": "",
      "desc": "Bandi regionali aperti ora e previsti nei prossimi mesi, adatti ai tuoi progetti"},
