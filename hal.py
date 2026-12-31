@@ -10081,6 +10081,17 @@ def _cmd_regione(arg, state, excludes):
     tg_send(f"🗺️ Chiedo al motore le case di {html.escape(region[:60])}. Ti rispondo qui entro un minuto.")
 
 
+def _cmd_conosco(arg, state, excludes):
+    """Who the owner knows at a company, from the radar's private contact graph. Only queues the question."""
+    question = re.sub(r"\s+", " ", (arg or "").strip())[:120]
+    ok, kind = enqueue_radar_request("network", question)
+    if not ok:
+        tg_send(_HOUSE_ERROR_TEXT.get(kind, _HOUSE_ERROR_TEXT["unavailable"]))
+        return
+    about = f": <b>{html.escape(question)}</b>" if question else ""
+    tg_send(f"🕸️ Guardo tra i tuoi contatti Instagram{about}. Ti rispondo qui entro un minuto.")
+
+
 # What the radar answers about a call it already follows (its calendar_watch.reply), instead of reading a new one.
 _SEGUI_REPLY_RE = re.compile(r"^(?:info|lascia|inviat[oa])\b.{0,110}$", re.IGNORECASE)
 
@@ -12653,6 +12664,9 @@ COMMANDS = [
     {"canonical": "/regione", "aliases": ["/region"], "handler": _cmd_regione,
      "group": "Contatti film", "args": "<regione>",
      "desc": "Case di produzione note in una regione (film commission, sede, fondi regionali)"},
+    {"canonical": "/conosco", "aliases": ["/know", "/whoiknow"], "handler": _cmd_conosco, "raw_arg": True,
+     "group": "Contatti film", "args": "[casa o persona|case|migliori]",
+     "desc": "Chi conosci su Instagram in una casa; «case»: quelle che raggiungi tramite qualcuno; «migliori»: i legami più utili"},
 
     # Help (defined last so it can introspect the others)
     {"canonical": "/aiuto", "aliases": ["/help", "/?"], "handler": None,
@@ -12792,7 +12806,7 @@ _PHRASE_TITLES_MAX = 10
 # on purpose: they delete things without asking first.
 _PHRASE_COMMANDS = ("/costi", "/coda", "/lista", "/falliti", "/stato", "/aiuto", "/bandi", "/regione", "/copione",
                     "/lezioni", "/statistiche", "/sub", "/scarica", "/regista", "/sincronizza", "/traduci", "/subeng", "/cancella", "/rimuovi",
-                    "/scansiona", "/segui")
+                    "/scansiona", "/segui", "/conosco")
 
 _PHRASE_REGIONS = ("abruzzo", "alto adige", "basilicata", "calabria", "campania", "emilia romagna",
                    "friuli venezia giulia", "lazio", "liguria", "lombardia", "marche", "molise", "piemonte", "puglia",
@@ -12836,6 +12850,9 @@ _PHRASE_SMALL_TALK_RE = re.compile(
 _PHRASE_BARE_GET_RE = re.compile(r"^(?:scarica|scaricami|trova|trovami|cerca|cercami)(?: (?:un|il) film)?$")
 _PHRASE_PRIVATE_RE = re.compile(r"\S{20,}|\b(?:password|passwd|pin|token|chiave|codice|key)\b", re.IGNORECASE)
 _PHRASE_HOUSES_RE = re.compile(r"\b(?:case|casa di produzione|produttor[ei]|produttrici|produzioni)\b")
+# "chi conosco alla Fabbrica Film?" keeps the name as typed; "quali case conosco tramite qualcuno?" asks for the list.
+_PHRASE_KNOW_AT_RE = re.compile(r"^chi conosco\s+(?:(?:a|ad|in|da|di|alla|allo|al|all'|nella|nel|presso)(?:\s+|(?<=')))?(\S.*)$", re.IGNORECASE)
+_PHRASE_KNOWN_HOUSES_RE = re.compile(r"^(?:(?:quali|che) )?case (?:di produzione )?(?:che )?conosco\b")
 _PHRASE_SUBS_RE = re.compile(r"\b(?:subs?|sottotitol[oi])\b")
 _PHRASE_SYNC_RE = re.compile(r"\b(?:r?i?allinea\w*|sincronizz\w+|sistema\w*|sfasat[oi]|fuori (?:tempo|sync|sincrono)|"
                              r"in (?:ritardo|anticipo))\b")
@@ -13175,6 +13192,12 @@ def understand_phrase(text, library, calls=()):
         for region in _PHRASE_REGIONS:
             if f" {_fold(region)} " in f" {folded} ":
                 return _phrase_run("/regione", region)
+
+    if _PHRASE_KNOWN_HOUSES_RE.search(folded):
+        return _phrase_run("/conosco", "case")
+    known = _PHRASE_KNOW_AT_RE.match(text)
+    if known:
+        return _phrase_run("/conosco", known.group(1))
 
     for command, pattern in _PHRASE_READS:
         if pattern.search(folded):

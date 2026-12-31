@@ -4566,6 +4566,56 @@ class TestRegioneCommand(unittest.TestCase):
         self.assertTrue(any("/regione" in s for s in sent))
 
 
+class TestConoscoCommand(unittest.TestCase):
+    def _run(self, arg, result=(True, None)):
+        sent = []
+        with patch.object(hal, "tg_send", side_effect=lambda *a, **k: sent.append(a[0])), \
+             patch.object(hal, "enqueue_radar_request", return_value=result) as enq:
+            hal._cmd_conosco(arg, {}, [])
+        return sent, enq
+
+    def test_queues_the_question_as_typed(self):
+        sent, enq = self._run("  Fabbrica   Lunare Film ")
+        enq.assert_called_once_with("network", "Fabbrica Lunare Film")
+        self.assertIn("Fabbrica Lunare Film", sent[0])
+
+    def test_without_argument_asks_for_the_overview(self):
+        sent, enq = self._run(None)
+        enq.assert_called_once_with("network", "")
+        self.assertEqual(len(sent), 1)
+
+    def test_long_or_html_text_is_safe(self):
+        sent, enq = self._run("<b>" + "x" * 500)
+        self.assertEqual(len(enq.call_args.args[1]), 120)
+        self.assertIn("&lt;b&gt;", sent[0])
+
+    def test_database_error_is_reported(self):
+        for kind in ("not_configured", "timeout"):
+            sent, _ = self._run("case", (False, kind))
+            self.assertEqual(sent, [hal._HOUSE_ERROR_TEXT[kind]])
+
+    def test_only_inserts_a_request(self):
+        with patch.object(hal, "TURSO_DATABASE_URL", "libsql://x.example"), patch.object(hal, "TURSO_AUTH_TOKEN", "t"), \
+             patch.object(hal, "tg_send"), patch.object(hal, "turso_execute", return_value=(True, None)) as ex:
+            hal._cmd_conosco("case", {}, [])
+        ex.assert_called_once_with("INSERT INTO radar_requests(kind, payload) VALUES(?, ?)", ["network", "case"])
+
+    def test_aliases_keep_the_case_and_typos_get_a_hint(self):
+        for name in ("/conosco", "/know", "/whoiknow"):
+            with patch.object(hal, "enqueue_radar_request", return_value=(True, None)) as enq, patch.object(hal, "tg_send"):
+                self.assertTrue(hal.dispatch_command(f"{name} Fabbrica Film", {}, []))
+            enq.assert_called_once_with("network", "Fabbrica Film")
+        self.assertEqual(hal._suggest_command("/conosko"), "/conosco")
+        self.assertEqual(hal._suggest_command("/conoco"), "/conosco")
+
+    def test_listed_in_help(self):
+        sent = []
+        with patch.object(hal, "tg_send", side_effect=lambda *a, **k: sent.append(a[0])):
+            hal._cmd_aiuto("", {}, [])
+        self.assertTrue(any("/conosco" in s for s in sent))
+        self.assertTrue(all(len(s) <= 4096 for s in sent))
+
+
 class TestFollowedCalls(unittest.TestCase):
     def setUp(self):
         for p in (patch.object(hal, "_followed_calls", {"time": 0, "titles": []}),
@@ -10910,6 +10960,13 @@ class TestUnderstandPhrase(unittest.TestCase):
         self.assertRuns("conosci qualche produttore in Friuli-Venezia Giulia?", "/regione", "friuli venezia giulia")
         self.assertRuns("che case ci sono in Valle d'Aosta", "/regione", "valle d'aosta")
 
+    def test_who_do_i_know_questions(self):
+        self.assertRuns("chi conosco alla Fabbrica Film?", "/conosco", "Fabbrica Film")
+        self.assertRuns("Chi conosco all'Officina Lunare", "/conosco", "Officina Lunare")
+        self.assertRuns("chi conosco in Anima Film", "/conosco", "Anima Film")
+        self.assertRuns("quali case conosco tramite qualcuno?", "/conosco", "case")
+        self.assertRuns("che case di produzione conosco", "/conosco", "case")
+
     def test_download_requests_ask_first(self):
         for text in ("scaricami Paterson", "mi trovi Paterson?", "puoi scaricare Paterson", "vorrei vedere Paterson",
                      "Ehi HAL, riesci a procurarmi Paterson per favore?", "scarica il film Paterson", "cercami Paterson"):
@@ -11045,7 +11102,7 @@ class TestUnderstandPhrase(unittest.TestCase):
     def test_plain_titles_are_not_requests(self):
         for text in ("Dune", "La casa", "Prova a prendermi", "Chiamami col tuo nome", "Chi ha incastrato Roger Rabbit",
                      "Come eravamo", "Cerca di capirmi", "Il costo della vita", "La coda del diavolo",
-                     "Le vite degli altri", "Voglio la testa di Garcia", "Chi è senza colpa", "Scappa", "L'ultimo bando",
+                     "Le vite degli altri", "Voglio la testa di Garcia", "Chi è senza colpa", "Ti conosco mascherina", "Chi conosce Adam", "Scappa", "L'ultimo bando",
                      "L'ultima lezione", "La lezione di piano", "The Departed", "Fuori orario", "Stato di grazia"):
             with self.subTest(text):
                 self.assertIsNone(self.understand(text, library=[]))
@@ -11686,8 +11743,10 @@ class TestPhraseEndToEnd(unittest.TestCase):
     def test_radar_questions_only_queue_a_request(self):
         self.say("che bandi ci sono?")
         self.say("case di produzione in Toscana")
+        self.say("chi conosco alla Fabbrica Film?")
         statements = [c[3]["requests"][0]["stmt"] for c in self.net.called("radar.test")]
-        self.assertEqual([s["args"][0]["value"] for s in statements], ["calls_calendar", "toscana"])
+        self.assertEqual([s["args"][0]["value"] for s in statements], ["calls_calendar", "toscana", "network"])
+        self.assertEqual(statements[2]["args"][1]["value"], "Fabbrica Film")
         self.assertTrue(all(s["sql"].startswith("INSERT INTO radar_requests") for s in statements))
 
     def test_questions_are_answered_without_the_network(self):
